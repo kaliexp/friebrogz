@@ -1,9 +1,8 @@
 # Security review: RPC bridge, extensions, filter lists
 
-Scope: code reading only. Nothing was compiled or run when this review was written, and the
-fixes listed under "Changed in this branch" have not been compiled or tested. Run the Servo-free
-test command from `AGENTS.md` before merging. Items marked **needs a running build** cannot be
-settled by reading code.
+Scope: code reading first. The fixes under "Changed with this review" were then compiled and
+tested together with `main` (all Servo-free tests, clippy, a release build and the smoke test).
+Items marked **needs a running build** cannot be settled by reading code.
 
 Reviewed: `friebrogz-net` (`lib.rs`, `rpc.rs`, `ratelimit.rs`, `protocol.rs`, `update.rs`,
 `icons.rs`, `datauri.rs`), `friebrogz-ext` (`lib.rs`, `package.rs`, `util.rs`, `rpc.rs`,
@@ -11,32 +10,30 @@ Reviewed: `friebrogz-net` (`lib.rs`, `rpc.rs`, `ratelimit.rs`, `protocol.rs`, `u
 Not reviewed: `manifest.rs`, `i18n.rs`, `content.rs`, `pattern.rs`, `shim.js`, `friebrogz-core`
 loaders, the Servo glue in `friebrogz`, `friebrogz-tabs` and `friebrogz-platform`.
 
+## Checked: no fix needed
+
+### S1. RPC tokens in Resource Timing grant a page nothing new
+
+Every RPC call is a `fetch` to `https://friebrogz.internal/rpc?t=<token>&m=...&p=...`, so a page
+script may see the URL, token included, through `performance.getEntriesByType("resource")` or a
+`PerformanceObserver`. Whether Servo 0.9.0 records these entries was not checked in a running
+build, because no token a page can see this way gives it more than it already has:
+
+- **Content token** of an extension: the page can already read it (CONTRACT.md, "What a hostile
+  page can do": wrap `fetch` before the script captures it, or read `Function.toString`). Its
+  principal is limited to the content-script methods for its own tab.
+- **Internal token** (generic-hide script): the `Principal::Internal` arm in
+  `friebrogz-net/src/lib.rs` answers only `blocker.hide`, which returns CSS that hides the classes
+  and ids the caller passed. A page can write that CSS itself.
+- **Extension-page token** (popup, background): injected only into the extension's own views, and
+  the bridge accepts it only from those views (the `View` match in `friebrogz-net/src/lib.rs`
+  returns `unauthorized` for any other caller). It never reaches a tab.
+
+So `performance.clearResourceTimings()` or moving the token into a header would not narrow
+anything; do not add them. Revisit only if a token with more rights than the content methods ever
+runs in a page world.
+
 ## Open: needs a running build
-
-### S1. The RPC token may be readable by page scripts (high if confirmed)
-
-Every RPC call is a `fetch` to `https://friebrogz.internal/rpc?t=<token>&m=...&p=...`. Scripts
-run in the page's own world (Servo has no isolated worlds). If Servo records these fetches in
-Resource Timing, any page script can read the full URL, including the token, with
-`performance.getEntriesByType("resource")` or a `PerformanceObserver`. With an extension's
-token a page could call that extension's RPC: `storage.*` (read and write its data),
-`tabs.create` and `tabs.update` (open or navigate to http(s) URLs),
-`declarativeNetRequest.updateDynamicRules` (block or redirect the user's requests). With the
-internal token it could call `blocker.hide`.
-
-Check: in a page with an extension content script or the generic-hide script, run
-`performance.getEntriesByType("resource").filter(e => e.name.includes("friebrogz.internal"))`.
-If entries appear, the token is exposed.
-
-If it is exposed, options, from smallest change to largest:
-1. Call `performance.clearResourceTimings()` after each RPC. Does not stop a
-   `PerformanceObserver` that is already registered.
-2. Move the token out of the URL into a request header the page cannot read from timing entries.
-   Only CORS-safelisted headers avoid a preflight; check how Servo treats preflight for
-   intercepted requests before choosing this.
-3. Use a per-call value derived from a secret kept in the closure, accepted once and in order by
-   `Tokens`, so that a token read from a timing entry is already spent.
-
 ### S2. A document request without referrer or origin gets unrestricted file access (medium)
 
 `friebrogz-net/src/protocol.rs` `resolve_initiator` returns `Initiator::Browser` for a document
@@ -59,7 +56,7 @@ from `about:blank` (the parent could change globals before the script runs), and
 patches prototypes (`Promise.prototype.then`, `Array.prototype`) that the scripts use after
 capturing. Both need tests in a real page.
 
-## Changed in this branch (uncompiled and untested)
+## Changed with this review (compiled and tested)
 
 | Id | Problem | Change |
 |---|---|---|
