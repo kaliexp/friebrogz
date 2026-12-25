@@ -1,5 +1,11 @@
 # Friebrogz v1 contract
 
+> **Status.** This file is the design contract from the first parallel build. Its API listings, the
+> RPC bridge and the content injection design are still the reference for how the code behaves.
+> Its ownership rules ("Owner" columns, "edit only your own crate", the shared target directory
+> `/root/browser/target`) belong to that first build and no longer apply. Current rules are in
+> `AGENTS.md`; the runtime picture is in `docs/architecture.md`.
+
 Development contract between the app crate (`friebrogz`) and the library crates. Locked; changes go
 through the integration owner (the `friebrogz` crate author). Anything uncertain goes to
 "Verify at integration" at the bottom, not into more design.
