@@ -8,14 +8,20 @@ and the one that parses the most untrusted input (packages, manifests, rules). R
 
 | File | Responsibility |
 |---|---|
-| `lib.rs` | `Extension`, `ExtError`, `ExtensionManager` (install, uninstall, enable, list, content injections, `check_request`, `resource`, `handle_rpc`, `flush`). |
+| `lib.rs` | `Extension`, `ExtError`, `ExtensionManager` (install, uninstall, enable, list, content injections, `check_request`, `resource`, `handle_rpc`, background commands, `flush`). |
 | `package.rs` | CRX2, CRX3, XPI and ZIP packages. Signatures are not verified in v1; the CRX header only yields the extension ID. |
 | `manifest.rs` | `manifest.json` parsing, validation, localization, extension IDs. |
 | `content.rs` | `content_scripts` and `web_accessible_resources` parsing and matching. |
 | `pattern.rs` | Match patterns and globs compiled to regex sources. The same source string is used by the Rust `regex` crate and by JavaScript `RegExp`. |
 | `dnr.rs` | declarativeNetRequest: rule parsing, compilation, matching and precedence. |
 | `js.rs` | Generates the JavaScript: `chrome`/`browser` shim, extension page shim, wrapped content scripts. |
-| `rpc.rs` | `handle_rpc`: the browser side of the shim (`runtime.getManifest`, `storage.*`, `tabs.query/create/update`, `declarativeNetRequest.*`, `action.*`). |
+| `rpc.rs` | Extension-page RPC methods (`runtime.getManifest`, `storage.*`, `tabs.query/create/update`, `declarativeNetRequest.*`, `action.*`, `window.close`). |
+| `hub.rs` | Background contexts, messaging, alarms and tab events as the manager drives them; dispatches the background, popup and content-script RPC methods. |
+| `messaging.rs` | `runtime.sendMessage`, `tabs.sendMessage`, ports, broadcast events and `scripting.executeScript` replies. Senders are built from browser-side facts. |
+| `background.rs` | The `background` manifest entry and the generated page that hosts a service worker or event page. |
+| `lifecycle.rs` | One background's start/idle/stop bookkeeping with an injected clock. |
+| `alarms.rs` | `chrome.alarms` scheduling and persistence. |
+| `tabinfo.rs` | The Chrome `Tab` object, `tabs.query` filters and `tabs.on*` events from two tab-list snapshots. |
 | `storage.rs` | `chrome.storage` areas. `local` and `sync` share one file-backed map; `session` is in memory. |
 | `i18n.rs` | `_locales` message loading and `__MSG_name__` substitution. |
 | `util.rs` | Path-safety and file helpers. |
@@ -46,8 +52,10 @@ and the one that parses the most untrusted input (packages, manifests, rules). R
 
 ## Out of scope in v1
 
-Background pages and service workers, `runtime.sendMessage`/`onMessage`, `webRequest`,
-`modifyHeaders`, options pages, devtools. Adding any of them is a design task, not a bug fix.
+`webRequest`, `modifyHeaders`, extension options pages, devtools, `declarativeNetRequest` session
+rules, `registerContentScripts`, separate MAIN/ISOLATED worlds. Adding any of them is a design task,
+not a bug fix. Backgrounds and messaging exist (see `hub.rs`, `lifecycle.rs`, `messaging.rs` and
+"Hosting"/"Lifecycle" in `CONTRACT.md`); change them as features, not as v1 exceptions.
 
 ## Tests
 

@@ -10,8 +10,11 @@ list is "Verify at integration" in `CONTRACT.md`.
   gate and all WebView callbacks run there.
 - **Content processes.** Servo's multiprocess mode (default) re-executes the same binary with
   `--content-process <token>`. `main()` handles that argument first and calls
-  `servo::run_content_process`. Single-process mode is a setting. The sandbox is off unless
-  `FRIEBROGZ_SANDBOX=1`.
+  `servo::run_content_process`. Single-process mode is a setting. On Linux x86_64 the content
+  processes run in Servo's sandbox (the patched gaol in `vendor/gaol`) when a one-time probe at
+  startup passes (`friebrogz-platform::sandbox::probe`); otherwise they run without it and the
+  reason is logged. `FRIEBROGZ_SANDBOX=0` or `1` forces it off or on. There is no sandbox on
+  macOS arm64 or Windows (Servo 0.9.0 has none there); on Intel Macs it is off unless forced.
 - **Worker threads.** Filter list updates (`friebrogz-net::update`), the memory `Monitor`
   (`friebrogz-platform::memory`). They wake the event loop with a `Waker`/`UserEvent`
   (`friebrogz/src/events.rs`) and never touch Servo or egui directly.
@@ -94,7 +97,17 @@ scripts that apply to the top frame only check `window.top === window` at runtim
 `friebrogz-ext` installs `.crx`, `.xpi`, `.zip` and unpacked directories, parses manifests (MV2 and
 MV3), injects `content_scripts`, evaluates `declarativeNetRequest` rules, stores `storage` areas, and
 generates the `chrome`/`browser` shim that calls the RPC bridge. The popup is a WebView in its own
-offscreen context (`friebrogz/src/popup.rs`). There are no background pages or service workers.
+offscreen context (`friebrogz/src/popup.rs`).
+
+Backgrounds (MV3 service workers, MV2 event and background pages) run in hidden WebViews
+(`friebrogz/src/background.rs`). Servo 0.9.0 cannot run service workers on `chrome-extension://`,
+so a worker script runs as a page script with a shim for `self`, `importScripts` and the worker
+lifecycle events. `friebrogz_ext::lifecycle` starts a background on demand (install, startup, a
+message or port, an alarm, `action.onClicked`, tab and storage events it listens to) and stops it
+after 30 s idle with no open port and no pending answer; a persistent MV2 background never stops.
+Messages, ports, events and `scripting` results reach a page through a held `runtime.poll` request
+that `Net::pump` answers. The browser builds `sender` itself; a page cannot forge it. The full
+design is under "Hosting" and "Lifecycle" in `CONTRACT.md`.
 
 ## Persistent state
 
@@ -105,8 +118,13 @@ The session saves on a timer and when the model reports a change.
 
 ## Known limits
 
-- No background pages or service workers for extensions.
+- Content scripts share the page's JS world (Servo has no isolated worlds), so a page can read the
+  extension's content token and act as its content script in its own tab (see "What a hostile page
+  can do" in `CONTRACT.md`).
+- Servo 0.9.0 lacks `SVGStyleElement` and `IntersectionObserver`; some extensions only partly work
+  (Dark Reader leaves Wikipedia white). A stopped background leaves a zombie process entry until exit.
 - Back/forward history is not restored after a restart (Servo has no API to seed it); the current
   URL is.
-- The Linux sandbox is off by default because Servo's seccomp filter lacks `prlimit64`.
+- When unprivileged user namespaces are blocked (Ubuntu 24.04 AppArmor default, many containers and
+  CI runners) the Linux sandbox cannot start and pages run without it.
 - Intercepted responses on pages with a strict CSP `connect-src` may be refused. Unverified.
