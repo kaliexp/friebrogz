@@ -201,8 +201,8 @@ fn run_at_wrappers() {
     assert!(
         pos("/*S*/") < pos("/*E*/") && pos("/*E*/") < pos("/*I*/") && pos("/*I*/") < pos("/*I2*/")
     );
-    assert_eq!(js.matches("(function (chrome, browser) {").count(), 4);
-    assert_eq!(js.matches("})($ext, $ext);").count(), 4);
+    assert_eq!(js.matches("(function (chrome, browser, SVGStyleElement) {").count(), 4);
+    assert_eq!(js.matches("})($ext, $ext, $w.SVGStyleElement || function SVGStyleElement() {});").count(), 4);
 }
 
 #[test]

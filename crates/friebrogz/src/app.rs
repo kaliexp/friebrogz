@@ -192,6 +192,7 @@ impl Running {
         // No RefCell borrow of the shell is held here: delegate callbacks run inside the spin.
         shell.servo.spin_event_loop();
         shell.apply_pending();
+        shell.drive_extensions();
 
         let now = Instant::now();
         let due = shell.timers.borrow_mut().poll(now);
@@ -222,7 +223,7 @@ impl Running {
             shell.request_redraw();
         }
         let mut next = shell.timers.borrow().next_deadline();
-        for at in [self.repaint_at, shell.tooltip_deadline()].into_iter().flatten() {
+        for at in [self.repaint_at, shell.tooltip_deadline(), shell.net.next_wake(now)].into_iter().flatten() {
             next = next.min(at);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));

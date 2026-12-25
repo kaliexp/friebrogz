@@ -1,7 +1,7 @@
 //! The page/extension to browser RPC bridge (CONTRACT.md "Bridge"): tokens, request parsing,
 //! authentication, rate limiting and response bodies. Pure apart from token generation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use base64::Engine;
@@ -14,18 +14,30 @@ use crate::ratelimit::RateLimiter;
 pub const RPC_HOST: &str = "friebrogz.internal";
 /// The endpoint scripts append `?t=..&m=..&p=..` to.
 pub const RPC_BASE: &str = "https://friebrogz.internal/rpc";
+/// One-shot tokens that scripts started by `scripting.executeScript` report back with.
+const MAX_EXEC_TOKENS: usize = 256;
+/// Longest document key the bridge accepts in `c`.
+const MAX_CTX_KEY: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Principal {
     Internal,
+    /// The extension's own pages (popup, background). The token never reaches a web page.
     Extension(String),
+    /// The extension's content scripts. They run in the page's JS world, so the page can learn
+    /// this token; it only opens what content scripts may do anyway.
+    Content(String),
+    /// A script the browser injected with `scripting.*`; valid for one result.
+    Exec { ext: String, eid: u64 },
 }
 
 /// One random token per principal for this run.
 pub struct Tokens {
     internal: String,
     by_ext: HashMap<String, String>,
+    by_content: HashMap<String, String>,
     by_token: HashMap<String, Principal>,
+    exec_order: VecDeque<String>,
 }
 
 fn random_token() -> String {
@@ -47,7 +59,9 @@ impl Tokens {
         Tokens {
             internal,
             by_ext: HashMap::new(),
+            by_content: HashMap::new(),
             by_token,
+            exec_order: VecDeque::new(),
         }
     }
 
@@ -55,7 +69,7 @@ impl Tokens {
         &self.internal
     }
 
-    /// The extension's token, created on first use.
+    /// The token of the extension's own pages, created on first use.
     pub fn token_for(&mut self, ext_id: &str) -> String {
         if let Some(t) = self.by_ext.get(ext_id) {
             return t.clone();
@@ -65,6 +79,41 @@ impl Tokens {
         self.by_token
             .insert(token.clone(), Principal::Extension(ext_id.to_owned()));
         token
+    }
+
+    /// The token handed to the extension's content scripts, created on first use.
+    pub fn content_token_for(&mut self, ext_id: &str) -> String {
+        if let Some(t) = self.by_content.get(ext_id) {
+            return t.clone();
+        }
+        let token = random_token();
+        self.by_content.insert(ext_id.to_owned(), token.clone());
+        self.by_token
+            .insert(token.clone(), Principal::Content(ext_id.to_owned()));
+        token
+    }
+
+    /// A fresh single-use token for the script `eid` of `ext`. The oldest ones are forgotten
+    /// when too many are outstanding.
+    pub fn exec_token(&mut self, ext_id: &str, eid: u64) -> String {
+        let token = random_token();
+        self.by_token
+            .insert(token.clone(), Principal::Exec { ext: ext_id.to_owned(), eid });
+        self.exec_order.push_back(token.clone());
+        while self.exec_order.len() > MAX_EXEC_TOKENS {
+            if let Some(old) = self.exec_order.pop_front() {
+                self.by_token.remove(&old);
+            }
+        }
+        token
+    }
+
+    /// Retires the token of a script that has reported.
+    pub fn consume_exec(&mut self, ext_id: &str, eid: u64) {
+        let gone = Principal::Exec { ext: ext_id.to_owned(), eid };
+        self.by_token.retain(|_, p| *p != gone);
+        let live = &self.by_token;
+        self.exec_order.retain(|t| live.contains_key(t));
     }
 
     pub fn principal(&self, token: &str) -> Option<&Principal> {
@@ -95,27 +144,45 @@ pub fn response_body(result: Result<Value, String>) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap_or_else(|_| br#"{"err":"internal error"}"#.to_vec())
 }
 
-pub type Handler<'a> = dyn FnMut(&Principal, &str, Value) -> Result<Value, String> + 'a;
+/// What the handler decided for one call.
+pub enum Reply {
+    Done(Result<Value, String>),
+    /// Answer later: the app keeps the request open (`runtime.poll`).
+    Hold,
+}
 
-/// Answers one request to `friebrogz.internal`: `(status, body)`. Paths other than `/rpc` are
-/// 404. Every RPC outcome, errors included, is a 200 with `{"ok":..}` or `{"err":".."}`.
-/// `handler` runs only for an authenticated, in-limit, well-formed call.
+/// What `dispatch` decided for one request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    Done(u16, Vec<u8>),
+    Hold,
+}
+
+/// `(principal, method, params, document key)`. The key is whatever the page put in `c`,
+/// empty when absent or oversized; the handler validates it.
+pub type Handler<'a> = dyn FnMut(&Principal, &str, Value, &str) -> Reply + 'a;
+
+/// Answers one request to `friebrogz.internal`. Paths other than `/rpc` are 404. Every RPC
+/// outcome, errors included, is a 200 with `{"ok":..}` or `{"err":".."}`. `handler` runs only
+/// for an authenticated, in-limit, well-formed call.
 pub fn dispatch(
     url: &Url,
     tokens: &Tokens,
     limiter: &mut RateLimiter,
     now: Instant,
     handler: &mut Handler<'_>,
-) -> (u16, Vec<u8>) {
+) -> Answer {
+    let done = |status: u16, body: Vec<u8>| Answer::Done(status, body);
     if url.path() != "/rpc" {
-        return (404, Vec::new());
+        return done(404, Vec::new());
     }
-    let (mut t, mut m, mut p) = (None, None, None);
+    let (mut t, mut m, mut p, mut c) = (None, None, None, None);
     for (k, v) in url.query_pairs() {
         let slot = match k.as_ref() {
             "t" => &mut t,
             "m" => &mut m,
             "p" => &mut p,
+            "c" => &mut c,
             _ => continue,
         };
         if slot.is_none() {
@@ -126,22 +193,26 @@ pub fn dispatch(
     // Unknown tokens share one bucket so they cannot grow the limiter.
     let key = if principal.is_some() { t.as_deref().unwrap_or("") } else { "" };
     if !limiter.allow(key, now) {
-        return (200, response_body(Err("rate limited".to_owned())));
+        return done(200, response_body(Err("rate limited".to_owned())));
     }
     let Some(principal) = principal else {
-        return (200, response_body(Err("unauthorized".to_owned())));
+        return done(200, response_body(Err("unauthorized".to_owned())));
     };
     let Some(method) = m.as_deref().filter(|m| !m.is_empty()) else {
-        return (200, response_body(Err("bad request".to_owned())));
+        return done(200, response_body(Err("bad request".to_owned())));
     };
     let params = match p.as_deref() {
         None | Some("") => Value::Null,
         Some(p) => match base64url_decode(p).and_then(|b| serde_json::from_slice(&b).ok()) {
             Some(v) => v,
-            None => return (200, response_body(Err("bad request".to_owned()))),
+            None => return done(200, response_body(Err("bad request".to_owned()))),
         },
     };
-    (200, response_body(handler(principal, method, params)))
+    let ckey = c.as_deref().filter(|c| c.len() <= MAX_CTX_KEY).unwrap_or("");
+    match handler(principal, method, params, ckey) {
+        Reply::Done(result) => done(200, response_body(result)),
+        Reply::Hold => Answer::Hold,
+    }
 }
 
 #[cfg(test)]
@@ -155,16 +226,36 @@ mod tests {
     }
 
     fn call(url: &str, tokens: &Tokens, limiter: &mut RateLimiter) -> (u16, Value, Vec<(Principal, String)>) {
+        let (status, json, seen, _) = call_c(url, tokens, limiter);
+        (status, json, seen)
+    }
+
+    /// Also returns the document keys the handler saw.
+    fn call_c(
+        url: &str,
+        tokens: &Tokens,
+        limiter: &mut RateLimiter,
+    ) -> (u16, Value, Vec<(Principal, String)>, Vec<String>) {
         let mut seen = Vec::new();
-        let (status, body) = {
-            let mut handler = |p: &Principal, m: &str, params: Value| {
+        let mut keys = Vec::new();
+        let answer = {
+            let mut handler = |p: &Principal, m: &str, params: Value, c: &str| {
                 seen.push((p.clone(), m.to_owned()));
-                if m == "fail" { Err("nope".to_owned()) } else { Ok(params) }
+                keys.push(c.to_owned());
+                match m {
+                    "fail" => Reply::Done(Err("nope".to_owned())),
+                    "hold" => Reply::Hold,
+                    _ => Reply::Done(Ok(params)),
+                }
             };
             dispatch(&Url::parse(url).unwrap(), tokens, limiter, Instant::now(), &mut handler)
         };
+        let (status, body) = match answer {
+            Answer::Done(status, body) => (status, body),
+            Answer::Hold => (0, Vec::new()),
+        };
         let json = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() };
-        (status, json, seen)
+        (status, json, seen, keys)
     }
 
     fn limiter() -> RateLimiter {
@@ -184,6 +275,42 @@ mod tests {
         assert_eq!(t.principal(&a), Some(&Principal::Extension("ext-a".into())));
         assert_eq!(t.principal(t.internal()), Some(&Principal::Internal));
         assert_eq!(t.principal("0".repeat(32).as_str()), None);
+    }
+
+    #[test]
+    fn content_scripts_get_their_own_token_apart_from_the_extension_pages() {
+        let mut t = Tokens::new();
+        let page = t.token_for("ext-a");
+        let content = t.content_token_for("ext-a");
+        assert_ne!(page, content);
+        assert_eq!(t.content_token_for("ext-a"), content);
+        assert_eq!(t.principal(&content), Some(&Principal::Content("ext-a".into())));
+        assert_eq!(t.principal(&page), Some(&Principal::Extension("ext-a".into())));
+        assert_ne!(t.content_token_for("ext-b"), content);
+    }
+
+    #[test]
+    fn exec_tokens_are_single_use_and_bounded() {
+        let mut t = Tokens::new();
+        let a = t.exec_token("ext", 1);
+        let b = t.exec_token("ext", 2);
+        assert_eq!(t.principal(&a), Some(&Principal::Exec { ext: "ext".into(), eid: 1 }));
+        t.consume_exec("ext", 1);
+        assert_eq!(t.principal(&a), None);
+        assert!(t.principal(&b).is_some(), "other scripts keep theirs");
+        t.consume_exec("ext", 1);
+        t.consume_exec("other", 2);
+        assert!(t.principal(&b).is_some());
+
+        let first = t.exec_token("ext", 10);
+        for i in 0..MAX_EXEC_TOKENS as u64 {
+            t.exec_token("ext", 100 + i);
+        }
+        assert_eq!(t.principal(&first), None, "the oldest are forgotten");
+        assert_eq!(t.principal(&b), None);
+        let last = t.exec_token("ext", 999);
+        assert!(t.principal(&last).is_some());
+        assert!(t.exec_order.len() <= MAX_EXEC_TOKENS);
     }
 
     #[test]
@@ -249,6 +376,30 @@ mod tests {
         let (_, b, seen) = call(&format!("https://friebrogz.internal/rpc?t={ext}"), &tokens, &mut l);
         assert_eq!(b, json!({"err": "bad request"}));
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn the_document_key_is_passed_through_and_bounded() {
+        let mut tokens = Tokens::new();
+        let tok = tokens.content_token_for("abc");
+        let mut l = limiter();
+        let (_, _, seen, keys) = call_c(&format!("https://friebrogz.internal/rpc?t={tok}&c=tabc123&m=x"), &tokens, &mut l);
+        assert_eq!(seen, vec![(Principal::Content("abc".into()), "x".to_owned())]);
+        assert_eq!(keys, ["tabc123"]);
+        let (_, _, _, keys) = call_c(&format!("https://friebrogz.internal/rpc?t={tok}&m=x"), &tokens, &mut l);
+        assert_eq!(keys, [""], "absent");
+        let long = "a".repeat(MAX_CTX_KEY + 1);
+        let (_, _, _, keys) = call_c(&format!("https://friebrogz.internal/rpc?t={tok}&c={long}&m=x"), &tokens, &mut l);
+        assert_eq!(keys, [""], "oversized keys are dropped");
+    }
+
+    #[test]
+    fn a_handler_can_hold_the_request() {
+        let tokens = Tokens::new();
+        let url = Url::parse(&format!("https://friebrogz.internal/rpc?t={}&m=hold", tokens.internal())).unwrap();
+        let mut handler = |_: &Principal, _: &str, _: Value, _: &str| Reply::Hold;
+        let answer = dispatch(&url, &tokens, &mut limiter(), Instant::now(), &mut handler);
+        assert_eq!(answer, Answer::Hold);
     }
 
     #[test]

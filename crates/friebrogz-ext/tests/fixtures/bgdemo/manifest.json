@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Friebrogz Background Demo",
+  "version": "1.0",
+  "description": "Fixture for the background, messaging and alarms tests: MV3 module service worker, content script and popup.",
+  "permissions": ["alarms", "tabs", "storage", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "sw.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": { "default_title": "Demo", "default_popup": "popup.html" }
+}

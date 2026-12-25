@@ -19,6 +19,8 @@ const EDGE: f32 = 8.0;
 
 pub struct Popup {
     pub webview: WebView,
+    /// The extension this popup belongs to.
+    pub ext_id: String,
     context: Rc<OffscreenRenderingContext>,
     anchor: Rect,
     /// Popup size in points.
@@ -55,7 +57,7 @@ impl Popup {
         webview.notify_theme_change(shell.servo_theme());
         webview.show();
         webview.set_focused(true);
-        Popup { webview, context, anchor, size, needs_paint: Cell::new(true) }
+        Popup { webview, ext_id, context, anchor, size, needs_paint: Cell::new(true) }
     }
 
     /// Draws the popup frame and its page; returns the rectangle it occupies, in points.

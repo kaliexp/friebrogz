@@ -109,8 +109,10 @@ use std::rc::Rc;
 use url::Url;
 
 pub struct TabCtx { pub id: u64, pub url: String, pub title: String }
-pub struct LoadCtx { pub tab: Option<TabCtx>, pub active_tab: Option<TabCtx> }
-pub enum NetEffect { OpenTab { url: Url, active: bool }, UpdateActiveTab { url: Url }, ClosePopup, RefreshUi }
+/// Decided by the app from the WebView that sent the request, never from page data.
+pub enum View { Tab, Popup(String /*ext id*/), Background(String /*ext id*/) }
+pub struct LoadCtx { pub tab: Option<TabCtx>, pub active_tab: Option<TabCtx>, pub view: View }
+pub enum NetEffect { OpenTab { url: Url, active: bool }, UpdateActiveTab { url: Url }, ClosePopup, RefreshUi, CloseTab(u64), EvalInTab { tab: u64, script: String } }
 
 pub struct Net { /* private; main thread only */ }
 impl Net {
@@ -144,6 +146,19 @@ impl Net {
 
     pub fn extensions_view(&self, ctx: &egui::Context, active_tab: Option<u64>) -> Vec<ExtensionView>; // icon textures cached
     pub fn popup_url(&self, ext_id: &str) -> Option<Url>;
+
+    // Background contexts (CONTRACT.md "Background contexts and messaging"); `Net::new` runs `startup()`.
+    pub fn background_content(&self, servo: &Servo, ext_id: &str) -> Rc<UserContentManager>; // page shim + worker globals
+    pub fn background_url(&self, ext_id: &str) -> Option<Url>;
+    pub fn background_commands(&self, now: Instant) -> Vec<BgCommand>; // Start { ext_id, url } | Stop { ext_id }; call every tick
+    pub fn background_stopped(&self, ext_id: &str, crashed: bool);     // the WebView died on its own
+    pub fn active_backgrounds(&self) -> Vec<String>;
+    pub fn sync_tabs(&self, tabs: Vec<TabEntry>);                      // `Tabs::entries()` mapped; diffs become tabs.on* events
+    pub fn popup_opened(&self, ext_id: &str); pub fn popup_closed(&self, ext_id: &str);
+    pub fn action_clicked(&self, ext_id: &str, tab: Option<u64>) -> bool; // toolbar button without popup
+    pub fn fire_alarms(&self) -> bool;
+    pub fn pump(&self);                                                // answer held `runtime.poll` requests
+    pub fn next_wake(&self, now: Instant) -> Option<Instant>;          // earliest of idle stop, alarm, poll keep-alive
     pub fn install_file(&self, path: &std::path::Path) -> Result<String, String>;
     pub fn install_unpacked(&self, dir: &std::path::Path) -> Result<String, String>;
     pub fn set_extension_enabled(&self, id: &str, enabled: bool) -> Result<(), String>;

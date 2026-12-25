@@ -12,7 +12,7 @@ mod rpc;
 mod update;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -23,7 +23,11 @@ use std::time::{Duration, Instant};
 use friebrogz_blocker::{Blocker, DEFAULT_LISTS, Verdict, cache_age, generic_hide_script};
 use friebrogz_core::paths::Paths;
 use friebrogz_core::settings::{AdblockSettings, Language, Settings};
-use friebrogz_ext::{Effect, ExtensionManager, NetAction, NetRequest, RpcContext, TabInfo};
+use friebrogz_ext::messaging::Ctx;
+use friebrogz_ext::{
+    Caller, EXEC_URL_PLACEHOLDER, Effect, ExtensionManager, NetAction, NetRequest, RpcContext, TabInfo, caller_ctx,
+};
+pub use friebrogz_ext::{BgCommand, TabEntry};
 use friebrogz_ui::{AdblockView, ExtensionView, FilterListView};
 use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, LOCATION};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -38,7 +42,7 @@ use icons::IconCache;
 use lists::{enabled_lists, host_excepted, list_enabled};
 use protocol::ExtensionProtocol;
 use ratelimit::RateLimiter;
-use rpc::{Principal, RPC_BASE, RPC_HOST, Tokens, dispatch, is_internal};
+use rpc::{Answer, Principal, RPC_BASE, RPC_HOST, Reply, Tokens, dispatch, is_internal, response_body};
 use update::Updater;
 
 const COSMETIC_CSS_URL: &str = "https://friebrogz.internal/cosmetic.css";
@@ -57,10 +61,23 @@ pub struct TabCtx {
     pub title: String,
 }
 
+/// Which kind of WebView a request comes from. The app decides this from the WebView itself;
+/// nothing a page says can change it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Tab,
+    /// The popup of this extension.
+    Popup(String),
+    /// The hidden background page of this extension.
+    Background(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadCtx {
     pub tab: Option<TabCtx>,
     pub active_tab: Option<TabCtx>,
+    pub view: View,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +86,9 @@ pub enum NetEffect {
     UpdateActiveTab { url: Url },
     ClosePopup,
     RefreshUi,
+    CloseTab(u64),
+    /// Run this script in the page of the tab (`scripting.executeScript` and friends).
+    EvalInTab { tab: u64, script: String },
 }
 
 /// What `handle_load` does with a request.
@@ -78,6 +98,8 @@ enum Decision {
     Redirect(Url),
     Data(String, Vec<u8>),
     Internal(u16, Vec<u8>),
+    /// Keep the request open for this context's next delivery (`runtime.poll`).
+    Hold(String, Ctx),
 }
 
 struct Config {
@@ -93,6 +115,32 @@ struct TabContent {
     signature: Option<u64>,
 }
 
+/// How long an empty `runtime.poll` stays open before it is answered with nothing.
+const POLL_KEEPALIVE: Duration = Duration::from_secs(25);
+
+struct HeldPoll {
+    ext: String,
+    ctx: Ctx,
+    deadline: Instant,
+    /// `Some(body)` answers the page, `None` cancels the request.
+    answer: Box<dyn FnOnce(Option<Vec<u8>>)>,
+}
+
+struct EvalRequest {
+    ext: String,
+    tab: u64,
+    eid: u64,
+    script: String,
+}
+
+/// What one bridge call asks the app to do besides answering.
+#[derive(Default)]
+struct Collected {
+    effects: Vec<NetEffect>,
+    held: Option<(String, Ctx)>,
+    evals: Vec<EvalRequest>,
+    used_exec: Option<(String, u64)>,
+}
 pub struct Net {
     ext: Arc<Mutex<ExtensionManager>>,
     blocker: RefCell<Arc<Blocker>>,
@@ -105,6 +153,7 @@ pub struct Net {
     blocked: RefCell<HashMap<u64, u32>>,
     updater: Updater,
     icons: RefCell<IconCache>,
+    held: RefCell<Vec<HeldPoll>>,
 }
 
 fn lang_code(lang: Language) -> &'static str {
@@ -185,6 +234,7 @@ impl Net {
 
         let mut ext = ExtensionManager::load(&paths.extensions_dir(), &paths.extension_storage_dir());
         ext.set_ui_language(lang_code(lang));
+        ext.startup();
 
         let updater = Updater::new(blocker_dir, Arc::from(wake), age);
         if adb.enabled {
@@ -211,6 +261,7 @@ impl Net {
             blocked: RefCell::new(HashMap::new()),
             updater,
             icons: RefCell::new(IconCache::default()),
+            held: RefCell::new(Vec::new()),
         }
     }
 
@@ -247,9 +298,140 @@ impl Net {
         ucm
     }
 
+    /// A content manager for the extension's hidden background page: the page shim plus the
+    /// worker globals.
+    pub fn background_content(&self, servo: &Servo, ext_id: &str) -> Rc<UserContentManager> {
+        let ucm = Rc::new(UserContentManager::new(servo));
+        let token = self.tokens.borrow_mut().token_for(ext_id);
+        let js = lock(&self.ext).background_shim(ext_id, RPC_BASE, &token);
+        if !js.is_empty() {
+            ucm.add_script(Rc::new(UserScript::new(js, None)));
+        }
+        ucm
+    }
+
+    pub fn background_url(&self, ext_id: &str) -> Option<Url> {
+        lock(&self.ext).background_url(ext_id)
+    }
+
+    /// Backgrounds to start or stop now. Stopped ones lose their open polls.
+    pub fn background_commands(&self, now: Instant) -> Vec<BgCommand> {
+        let commands = lock(&self.ext).background_commands(now);
+        for c in &commands {
+            if let BgCommand::Stop { ext_id } = c {
+                self.drop_polls(|h| h.ext == *ext_id && h.ctx == Ctx::Background);
+            }
+        }
+        commands
+    }
+
+    /// The background WebView went away without being told to (crash, `window.close()`).
+    pub fn background_stopped(&self, ext_id: &str, crashed: bool) {
+        lock(&self.ext).background_stopped(ext_id, Instant::now(), crashed);
+        self.drop_polls(|h| h.ext == ext_id && h.ctx == Ctx::Background);
+    }
+
+    /// Extensions whose background is starting or running.
+    pub fn active_backgrounds(&self) -> Vec<String> {
+        lock(&self.ext).active_backgrounds()
+    }
+
+    /// The browser's tab list; changes become `tabs.on*` events.
+    pub fn sync_tabs(&self, tabs: Vec<TabEntry>) {
+        lock(&self.ext).set_tabs(tabs);
+    }
+
+    pub fn popup_opened(&self, ext_id: &str) {
+        lock(&self.ext).popup_opened(ext_id);
+        self.drop_polls(|h| h.ext == ext_id && h.ctx == Ctx::Popup);
+    }
+
+    pub fn popup_closed(&self, ext_id: &str) {
+        self.popup_opened(ext_id);
+    }
+
+    /// A toolbar button without a popup was clicked.
+    pub fn action_clicked(&self, ext_id: &str, tab: Option<u64>) -> bool {
+        lock(&self.ext).action_clicked(ext_id, tab)
+    }
+
+    /// Queues the alarms that are due. True if any fired.
+    pub fn fire_alarms(&self) -> bool {
+        lock(&self.ext).fire_due_alarms(friebrogz_ext::unix_ms())
+    }
+
+    /// When the app must call `background_commands`, `fire_alarms` or `pump` next.
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        let held = self.held.borrow().iter().map(|h| h.deadline).min();
+        let ext = lock(&self.ext).next_deadline(now);
+        [held, ext].into_iter().flatten().min()
+    }
+
+    /// Hands queued deliveries to the pages whose `runtime.poll` is open, and answers polls that
+    /// have been open long enough. Call after anything that can queue a delivery.
+    pub fn pump(&self) {
+        let now = Instant::now();
+        let ready: HashSet<(String, Ctx)> = lock(&self.ext).take_ready().into_iter().collect();
+        let mut held = self.held.borrow_mut();
+        let mut i = 0;
+        while i < held.len() {
+            let has = ready.contains(&(held[i].ext.clone(), held[i].ctx.clone()));
+            if has || held[i].deadline <= now {
+                let h = held.swap_remove(i);
+                let items = if has { lock(&self.ext).drain(&h.ext, &h.ctx) } else { Vec::new() };
+                (h.answer)(Some(response_body(Ok(Value::Array(items)))));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Cancels the open polls that match. The pages behind them are gone or being replaced.
+    fn drop_polls(&self, matches: impl Fn(&HeldPoll) -> bool) {
+        let mut held = self.held.borrow_mut();
+        let mut i = 0;
+        while i < held.len() {
+            if matches(&held[i]) {
+                (held.swap_remove(i).answer)(None);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The tab's document is going away: its content scripts and their polls are finished.
+    fn tab_navigated(&self, tab: u64) {
+        lock(&self.ext).tab_gone(tab);
+        self.drop_polls(|h| matches!(&h.ctx, Ctx::Frame { tab: t, .. } if *t == tab));
+    }
+
+    /// Keeps the request open; `pump` answers it.
+    fn hold(&self, load: WebResourceLoad, ext: String, ctx: Ctx) {
+        let url = load.request.url.as_url().clone();
+        let mut intercepted = load.intercept(
+            WebResourceResponse::new(url)
+                .headers(rpc_headers())
+                .status_code(StatusCode::OK),
+        );
+        let answer: Box<dyn FnOnce(Option<Vec<u8>>)> = Box::new(move |body| match body {
+            Some(body) => {
+                intercepted.send_body_data(body);
+                intercepted.finish();
+            },
+            None => intercepted.cancel(),
+        });
+        let mut held = self.held.borrow_mut();
+        // A page that polls again before its last poll was answered replaces it.
+        if let Some(i) = held.iter().position(|h| h.ext == ext && h.ctx == ctx) {
+            (held.swap_remove(i).answer)(Some(response_body(Ok(Value::Array(Vec::new())))));
+        }
+        held.push(HeldPoll { ext, ctx, deadline: Instant::now() + POLL_KEEPALIVE, answer });
+    }
+
     pub fn release_tab(&self, tab: u64) {
         self.tabs.borrow_mut().remove(&tab);
         self.blocked.borrow_mut().remove(&tab);
+        self.tab_navigated(tab);
     }
 
     /// `WebViewDelegate::load_web_resource`. Answers `https://friebrogz.internal/*`, applies
@@ -272,8 +454,7 @@ impl Net {
             let url = req.url.as_url();
             if is_internal(url) {
                 let sender = req.referrer_url.as_ref().map_or("", |u| u.as_str());
-                let (status, body) = self.answer_internal(url, ctx, sender, &mut effects);
-                Decision::Internal(status, body)
+                self.answer_internal(url, ctx, sender, &mut effects)
             } else {
                 if tab_scoped
                     && req.is_for_main_frame
@@ -281,6 +462,7 @@ impl Net {
                     && let Some(tab) = &ctx.tab
                 {
                     self.blocked.borrow_mut().remove(&tab.id);
+                    self.tab_navigated(tab.id);
                 }
                 self.decide(ctx, req)
             }
@@ -291,6 +473,7 @@ impl Net {
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 respond(load, status, headers, body);
             },
+            Decision::Hold(ext, c) => self.hold(load, ext, c),
             Decision::Cancel => {
                 self.count_blocked(ctx);
                 cancel(load);
@@ -414,26 +597,50 @@ impl Net {
         ctx: &LoadCtx,
         sender: &str,
         effects: &mut Vec<NetEffect>,
-    ) -> (u16, Vec<u8>) {
-        let tokens = self.tokens.borrow();
-        let mut limiter = self.limiter.borrow_mut();
-        let mut handler = |principal: &Principal, method: &str, params: Value| {
-            self.rpc_call(principal, method, params, ctx, sender, effects)
+    ) -> Decision {
+        let mut out = Collected::default();
+        let answer = {
+            let tokens = self.tokens.borrow();
+            let mut limiter = self.limiter.borrow_mut();
+            let mut handler = |principal: &Principal, method: &str, params: Value, ckey: &str| {
+                self.rpc_call(principal, method, params, ckey, ctx, sender, &mut out)
+            };
+            dispatch(url, &tokens, &mut limiter, Instant::now(), &mut handler)
         };
-        dispatch(url, &tokens, &mut limiter, Instant::now(), &mut handler)
+        if let Some((ext, eid)) = out.used_exec.take() {
+            self.tokens.borrow_mut().consume_exec(&ext, eid);
+        }
+        effects.append(&mut out.effects);
+        for e in std::mem::take(&mut out.evals) {
+            let token = self.tokens.borrow_mut().exec_token(&e.ext, e.eid);
+            let report = format!("{RPC_BASE}?t={token}&m=scripting.result");
+            effects.push(NetEffect::EvalInTab {
+                tab: e.tab,
+                script: e.script.replace(EXEC_URL_PLACEHOLDER, &report),
+            });
+        }
+        match answer {
+            Answer::Done(status, body) => Decision::Internal(status, body),
+            Answer::Hold => match out.held.take() {
+                Some((ext, c)) => Decision::Hold(ext, c),
+                None => Decision::Internal(500, response_body(Err("internal error".to_owned()))),
+            },
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rpc_call(
         &self,
         principal: &Principal,
         method: &str,
         params: Value,
+        ckey: &str,
         ctx: &LoadCtx,
         sender: &str,
-        effects: &mut Vec<NetEffect>,
-    ) -> Result<Value, String> {
+        out: &mut Collected,
+    ) -> Reply {
         match principal {
-            Principal::Internal => match method {
+            Principal::Internal => Reply::Done(match method {
                 "blocker.hide" => {
                     let blocker = Arc::clone(&self.blocker.borrow());
                     let css = blocker.generic_hide_css(
@@ -444,33 +651,61 @@ impl Net {
                     Ok(json!({ "css": css }))
                 },
                 _ => Err(format!("unknown method: {method}")),
+            }),
+            Principal::Exec { ext, eid } => {
+                out.used_exec = Some((ext.clone(), *eid));
+                if method != "scripting.result" {
+                    return Reply::Done(Err(format!("unknown method: {method}")));
+                }
+                lock(&self.ext).exec_result(ext, *eid, &params);
+                Reply::Done(Ok(Value::Null))
             },
-            Principal::Extension(id) => {
+            Principal::Extension(id) | Principal::Content(id) => {
+                // Which kind of page this is comes from the WebView that sent the request.
+                let caller = match (principal, &ctx.view) {
+                    (Principal::Extension(_), View::Background(v)) if v == id => Caller::Background,
+                    (Principal::Extension(_), View::Popup(v)) if v == id => Caller::Popup,
+                    (Principal::Content(_), View::Tab) if ctx.tab.is_some() => Caller::Content,
+                    _ => return Reply::Done(Err("unauthorized".to_owned())),
+                };
                 let rpc_ctx = RpcContext {
                     tab: ctx.tab.as_ref().map(tab_info),
                     active_tab: ctx.active_tab.as_ref().map(tab_info),
                     sender_url: sender.to_owned(),
+                    caller,
+                    ctx_key: ckey.to_owned(),
                 };
                 let result = lock(&self.ext).handle_rpc(id, &rpc_ctx, method, params);
                 for effect in result.effects {
                     match effect {
                         Effect::OpenTab { url, active } => {
                             if let Ok(url) = Url::parse(&url) {
-                                effects.push(NetEffect::OpenTab { url, active });
+                                out.effects.push(NetEffect::OpenTab { url, active });
                             }
                         },
                         Effect::UpdateActiveTab { url } => {
                             if let Ok(url) = Url::parse(&url) {
-                                effects.push(NetEffect::UpdateActiveTab { url });
+                                out.effects.push(NetEffect::UpdateActiveTab { url });
                             }
                         },
-                        Effect::ClosePopup => effects.push(NetEffect::ClosePopup),
+                        Effect::ClosePopup => out.effects.push(NetEffect::ClosePopup),
+                        Effect::CloseTab { tab } => out.effects.push(NetEffect::CloseTab(tab)),
+                        Effect::EvalInTab { tab, eid, script } => {
+                            out.evals.push(EvalRequest { ext: id.clone(), tab, eid, script });
+                        },
                     }
                 }
                 if method == "action.setBadgeText" && result.value.is_ok() {
-                    effects.push(NetEffect::RefreshUi);
+                    out.effects.push(NetEffect::RefreshUi);
                 }
-                result.value
+                if method == "runtime.poll"
+                    && matches!(&result.value, Ok(Value::Array(a)) if a.is_empty())
+                    && let Ok((c, _)) = caller_ctx(&rpc_ctx)
+                {
+                    out.held = Some((id.clone(), c));
+                    return Reply::Hold;
+                }
+                Reply::Done(result.value)
             },
         }
     }
@@ -507,7 +742,7 @@ impl Net {
             }
         }
         let injections =
-            lock(&self.ext).content_injections(url, RPC_BASE, &|id| self.tokens.borrow_mut().token_for(id));
+            lock(&self.ext).content_injections(url, RPC_BASE, &|id| self.tokens.borrow_mut().content_token_for(id));
         for injection in injections {
             if !injection.js.is_empty() {
                 scripts.push(injection.js);
@@ -645,7 +880,7 @@ impl Net {
                 description: e.description.clone(),
                 icon: icons.get(ctx, &e.id, e.icon.as_deref()),
                 enabled: e.enabled,
-                has_popup: e.popup.is_some(),
+                has_popup: e.popup.is_some() || e.has_action,
                 badge: ext.badge_text(&e.id, active_tab),
             })
             .collect()
@@ -667,11 +902,16 @@ impl Net {
     }
 
     pub fn set_extension_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
-        lock(&self.ext).set_enabled(id, enabled).map_err(|e| e.to_string())
+        lock(&self.ext).set_enabled(id, enabled).map_err(|e| e.to_string())?;
+        if !enabled {
+            self.drop_polls(|h| h.ext == id);
+        }
+        Ok(())
     }
 
     pub fn remove_extension(&self, id: &str) -> Result<(), String> {
         lock(&self.ext).uninstall(id).map_err(|e| e.to_string())?;
+        self.drop_polls(|h| h.ext == id);
         self.icons.borrow_mut().forget(id);
         Ok(())
     }
