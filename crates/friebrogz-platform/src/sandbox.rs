@@ -116,10 +116,15 @@ mod tests {
     }
 
     /// BPF reads 32-bit words: a `new_limit` pointer whose low word is zero must not pass the
-    /// "no new limit" check.
+    /// "no new limit" check. The only syscalls in the child are `mmap` and the `prlimit64` under
+    /// test, so `Killed` can only come from that `prlimit64` (glibc's `getrlimit` is itself a
+    /// `prlimit64`, which is why the current limit is read in the parent).
     #[test]
     fn setting_limits_through_a_pointer_with_a_zero_low_word_is_refused() {
-        let outcome = filtered(|| {
+        let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `current` is a valid `rlimit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) }, 0);
+        let outcome = filtered(move || {
             let at = 0x7f00_0000_0000_usize as *mut libc::c_void;
             // SAFETY: an anonymous private mapping at a fixed, unused address in the child.
             let page = unsafe {
@@ -136,10 +141,8 @@ mod tests {
                 return -1;
             }
             let limit = page.cast::<libc::rlimit>();
-            // SAFETY: `limit` points into the page mapped above.
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit) } != 0 {
-                return -1;
-            }
+            // SAFETY: `limit` points into the page mapped above; the write makes no syscall.
+            unsafe { limit.write(current) };
             prlimit(0, limit, std::ptr::null_mut())
         });
         assert_eq!(outcome, Outcome::Killed);
