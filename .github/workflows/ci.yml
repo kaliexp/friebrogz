@@ -1,4 +1,4 @@
-# Friebrogz CI on GitHub-hosted runners (ubuntu-24.04, macos-14 arm64, windows-2022).
+# Friebrogz CI on GitHub-hosted runners (ubuntu-24.04, macos-15 arm64, windows-2022).
 #
 # Caches: the repository cache limit is 10 GB. A Servo target dir is large, so rust-cache saves
 # only from main (save-if); PRs and tags restore main's cache. rust-cache cleans the target dir
@@ -112,7 +112,8 @@ jobs:
 
   macos:
     needs: test
-    runs-on: macos-14
+    # macos-14 was retired on 2026-11-02; servo 0.9.0 .github/workflows/macos.yml uses macos-15.
+    runs-on: macos-15
     timeout-minutes: 180
     env:
       # Matches LSMinimumSystemVersion in the app bundle.
