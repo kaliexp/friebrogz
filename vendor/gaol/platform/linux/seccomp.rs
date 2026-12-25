@@ -348,10 +348,15 @@ impl Filter {
             }
         });
 
-        // glibc and SpiderMonkey read resource limits with `prlimit64`. Only the read-only form
-        // (no new limit) is allowed.
+        // glibc and SpiderMonkey read resource limits with `prlimit64(0, resource, NULL, &old)`.
+        // Only that form: pid 0, this process (without a PID namespace any other pid is a real
+        // process of the same user, the browser included), and no new limit. Both 32-bit halves of
+        // each 64-bit argument are checked: a `new_limit` pointer whose low word is zero would
+        // otherwise pass as NULL.
         filter.if_syscall_is(libc::SYS_prlimit64 as u32, |filter| {
-            filter.if_arg2_is(0, |filter| filter.allow_this_syscall())
+            filter.if_arg_is_zero(ARG_0_OFFSET, |filter| {
+                filter.if_arg_is_zero(ARG_2_OFFSET, |filter| filter.allow_this_syscall())
+            })
         });
 
         // Thread names for debuggers and glibc's anonymous-mapping names. Nothing else in prctl.
@@ -521,6 +526,21 @@ impl Filter {
     fn if_arg2_is<F>(&mut self, value: u32, then: F) where F: FnMut(&mut Filter) {
         self.program.push(EXAMINE_ARG_2);
         self.if_k_is(value, then)
+    }
+
+    /// Runs `then` when the whole 64-bit argument at `offset` (an `ARG_n_OFFSET`) is zero. BPF
+    /// loads 32-bit words, so the low and the high word are checked separately (x86_64 is
+    /// little-endian: the high word follows the low one).
+    fn if_arg_is_zero<F>(&mut self, offset: u32, mut then: F) where F: FnMut(&mut Filter) {
+        self.examine_word(offset);
+        self.if_k_is(0, |filter| {
+            filter.examine_word(offset + 4);
+            filter.if_k_is(0, &mut then)
+        })
+    }
+
+    fn examine_word(&mut self, offset: u32) {
+        self.program.push(sock_filter { code: LD + W + ABS, k: offset, jt: 0, jf: 0 })
     }
 
     fn if_k_is<F>(&mut self, value: u32, mut then: F) where F: FnMut(&mut Filter) {

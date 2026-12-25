@@ -23,7 +23,10 @@ reason). Kill-on-violation is still the default action.
   accepted in that flag set).
 - Allowed with argument checks, added:
   - `fcntl`: only `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_DUPFD_CLOEXEC`.
-  - `prlimit64`: only without a new limit (argument 2 is NULL), which is how glibc reads limits.
+  - `prlimit64`: only `prlimit64(0, resource, NULL, old)`, which is how glibc reads limits: pid 0
+    (this process; there is no PID namespace, so another pid would reach a real process of the
+    same user) and no new limit. Both 32-bit words of each argument are checked, since BPF loads
+    words and a pointer whose low word is zero would otherwise pass as NULL.
   - `prctl`: only `PR_SET_NAME`, `PR_GET_NAME` and `PR_SET_VMA` (glibc names anonymous mappings).
   - `socketpair`: only `AF_UNIX`.
   - `setsockopt`, `getsockopt`: only `SOL_SOCKET`.

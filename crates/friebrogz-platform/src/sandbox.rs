@@ -19,18 +19,23 @@ pub fn probe() -> Result<(), String> {
     RESULT.clone()
 }
 
+/// Servo's `content_process_sandbox_profile` for the default resource reader, which is the one
+/// Friebrogz uses: `/dev/urandom` and no resource files.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn run() -> Result<(), String> {
+fn content_profile() -> Result<gaol::profile::Profile, String> {
     use std::path::PathBuf;
-    use std::time::Instant;
 
     use gaol::profile::{Operation, PathPattern, Profile};
 
-    // Servo's `content_process_sandbox_profile` for the default resource reader, which is the one
-    // Friebrogz uses: `/dev/urandom` and no resource files.
-    let profile = Profile::new(vec![Operation::FileReadAll(PathPattern::Literal(PathBuf::from("/dev/urandom")))])
-        .map_err(|()| "gaol rejected the content process profile".to_string())?;
+    Profile::new(vec![Operation::FileReadAll(PathPattern::Literal(PathBuf::from("/dev/urandom")))])
+        .map_err(|()| "gaol rejected the content process profile".to_string())
+}
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run() -> Result<(), String> {
+    use std::time::Instant;
+
+    let profile = content_profile()?;
     let started = Instant::now();
     let result = gaol::platform::linux::namespace::probe(&profile);
     log::info!(
@@ -46,4 +51,97 @@ fn run() -> Result<(), String> {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn probe() -> Result<(), String> {
     Err("the sandbox probe only exists on Linux x86_64".to_string())
+}
+
+/// The content-process seccomp filter itself, run in forked children. A compromised content
+/// process must not reach other processes: there is no PID namespace, and the browser runs with
+/// the same kernel uid.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use gaol::platform::linux::seccomp::Filter;
+
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        /// The syscall ran and returned 0.
+        Allowed,
+        /// The syscall ran and failed.
+        Failed,
+        /// Seccomp killed the process.
+        Killed,
+    }
+
+    /// Runs `call` in a forked child under the content-process filter.
+    fn filtered(call: impl FnOnce() -> libc::c_long) -> Outcome {
+        let filter = Filter::new(&super::content_profile().unwrap());
+        // SAFETY: between fork and `_exit` the child only makes syscalls: no allocation, no locks.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                if filter.activate().is_err() {
+                    libc::_exit(100);
+                }
+                libc::_exit(if call() == 0 { 0 } else { 101 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS {
+                return Outcome::Killed;
+            }
+            match libc::WEXITSTATUS(status) {
+                0 => Outcome::Allowed,
+                101 => Outcome::Failed,
+                code => panic!("child exited with {code} (100: the filter did not activate)"),
+            }
+        }
+    }
+
+    fn prlimit(pid: libc::pid_t, new: *const libc::rlimit, old: *mut libc::rlimit) -> libc::c_long {
+        // SAFETY: `new` and `old` are null or point to a valid `rlimit`.
+        unsafe { libc::syscall(libc::SYS_prlimit64, pid, libc::RLIMIT_NOFILE, new, old) }
+    }
+
+    #[test]
+    fn reading_own_limits_is_allowed() {
+        let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(filtered(|| prlimit(0, std::ptr::null(), &mut old)), Outcome::Allowed);
+    }
+
+    #[test]
+    fn other_processes_limits_are_out_of_reach() {
+        // SAFETY: getpid has no preconditions.
+        let parent = unsafe { libc::getpid() };
+        let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(filtered(|| prlimit(parent, std::ptr::null(), &mut old)), Outcome::Killed);
+    }
+
+    /// BPF reads 32-bit words: a `new_limit` pointer whose low word is zero must not pass the
+    /// "no new limit" check.
+    #[test]
+    fn setting_limits_through_a_pointer_with_a_zero_low_word_is_refused() {
+        let outcome = filtered(|| {
+            let at = 0x7f00_0000_0000_usize as *mut libc::c_void;
+            // SAFETY: an anonymous private mapping at a fixed, unused address in the child.
+            let page = unsafe {
+                libc::mmap(
+                    at,
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if page != at {
+                return -1;
+            }
+            let limit = page.cast::<libc::rlimit>();
+            // SAFETY: `limit` points into the page mapped above.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit) } != 0 {
+                return -1;
+            }
+            prlimit(0, limit, std::ptr::null_mut())
+        });
+        assert_eq!(outcome, Outcome::Killed);
+    }
 }
