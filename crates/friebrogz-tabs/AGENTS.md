@@ -20,7 +20,8 @@ Tabs, workspaces and essentials, plus the WebView lifecycle. Depends on Servo. R
 - A WebView dropped where no host is at hand (a crash) is queued in `released` and reported to the
   host by the next call that has one (`flush_released`). Every method that takes a host calls it first.
 - `take_dirty` is true once after a change worth saving; the shell saves the session on a timer.
-- New tab ids continue after `Session::max_tab_id`.
+- New tab ids continue after `Session::max_tab_id`. A session with a tab or workspace id at or above
+  `store::MAX_ID` (2^53 - 1, the largest integer JavaScript holds exactly) is renumbered from 1 at load.
 - Which tabs to unload is decided by `friebrogz_core::tab_policy::tabs_to_unload`; this crate only
   applies the result.
 

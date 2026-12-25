@@ -137,8 +137,33 @@ pub struct Model {
     dirty: bool,
 }
 
+/// Tab and workspace ids at or above this are renumbered when a session loads. Tab ids reach
+/// extensions as JSON numbers, and JavaScript represents integers exactly only up to 2^53 - 1.
+pub const MAX_ID: u64 = (1 << 53) - 1;
+
+/// Renumbers tab ids from 1 in load order (essentials, then workspaces) when any reaches
+/// `MAX_ID`, and likewise workspace ids; only a damaged or hand-edited file has such ids.
+/// Otherwise `max + 1` would sit at the top of the range and every new id would repeat it.
+/// A repeated id maps to one new id, so `from_session` still drops the repeats.
+fn renumber_out_of_range(session: &mut Session) {
+    if session.max_tab_id() >= MAX_ID {
+        let mut ids = HashMap::new();
+        let records = session.essentials.iter_mut().chain(session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()));
+        for rec in records {
+            let next = ids.len() as u64 + 1;
+            rec.id = *ids.entry(rec.id).or_insert(next);
+        }
+    }
+    if session.workspaces.iter().any(|w| w.id >= MAX_ID) {
+        for (i, w) in session.workspaces.iter_mut().enumerate() {
+            w.id = i as u64 + 1;
+        }
+    }
+}
+
 impl Model {
-    pub fn from_session(session: Session) -> Model {
+    pub fn from_session(mut session: Session) -> Model {
+        renumber_out_of_range(&mut session);
         let now = Instant::now();
         let next_tab_id = session.max_tab_id().saturating_add(1);
         let mut tabs: HashMap<u64, Tab> = HashMap::new();
@@ -822,20 +847,36 @@ mod tests {
         assert_eq!(listed, vec![1, 2, 3]);
     }
 
-    /// Ids at the top of the `u64` range must not overflow (a panic in debug builds, a wrap to
-    /// an id that is already in use in release builds).
+    /// Ids at the top of the range (a damaged or hand-edited file) are renumbered from 1 at load,
+    /// so new tabs and workspaces get ids that are not in use.
     #[test]
-    fn ids_at_the_top_of_the_range_do_not_overflow() {
+    fn out_of_range_ids_are_renumbered() {
         let mut m = Model::from_session(Session {
-            workspaces: vec![ws(u64::MAX, vec![rec(u64::MAX, false)], None)],
+            essentials: vec![rec(u64::MAX, false)],
+            workspaces: vec![
+                ws(u64::MAX, vec![rec(5, false), rec(u64::MAX, false), rec(u64::MAX - 1, true)], Some(2)),
+                ws(u64::MAX, vec![], None),
+            ],
             ..Session::default()
         });
-        assert_eq!(m.peek_id(), u64::MAX);
-        let _ = m.alloc_id();
-        let _ = m.alloc_id();
+        assert_eq!(m.essentials, vec![1]);
+        assert_eq!(order(&m, 0), vec![3, 2], "the repeat of the essential is dropped; pinned first");
+        assert_eq!(m.tabs[&2].url, "https://site5.test/");
+        assert_eq!(m.active, Some(3), "the active tab follows its record");
+        assert_eq!((m.workspaces[0].id, m.workspaces[1].id), (1, 2));
+        assert_eq!((m.alloc_id(), m.alloc_id()), (4, 5));
         m.new_workspace();
-        m.new_workspace();
-        assert_eq!(m.workspaces.len(), 3);
+        assert_eq!(m.workspaces[2].id, 3);
+    }
+
+    #[test]
+    fn ids_below_the_limit_are_kept() {
+        let m = Model::from_session(Session {
+            workspaces: vec![ws(MAX_ID - 1, vec![rec(MAX_ID - 1, false)], None)],
+            ..Session::default()
+        });
+        assert_eq!(m.peek_id(), MAX_ID);
+        assert_eq!(m.workspaces[0].id, MAX_ID - 1);
     }
 
     #[test]
