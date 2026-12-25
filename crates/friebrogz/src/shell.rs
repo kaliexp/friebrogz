@@ -409,6 +409,7 @@ impl Shell {
 
     pub fn on_title_changed(&self, webview: WebView, title: Option<String>) {
         let Some(tab) = self.tab_of(&webview) else { return };
+        crate::smoke::on_title(self.tabs.borrow().active_tab() == Some(tab), title.as_deref());
         if let (Some(title), Some(url)) = (title.as_deref(), webview.url()) &&
             matches!(url.scheme(), "http" | "https")
         {
