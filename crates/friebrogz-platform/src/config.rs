@@ -85,11 +85,11 @@ pub fn servo_opts(settings: &Settings, paths: &Paths) -> Opts {
 /// (or unset) is the platform default:
 /// - Linux x86_64: on when the sandbox probe shows it works on this machine, otherwise off with a
 ///   warning. The patched gaol in `vendor/gaol` has the seccomp allowlist glibc >= 2.33 needs.
-/// - macOS: off. Servo's Seatbelt path breaks here: pages do not load (the CI smoke test with
-///   `FRIEBROGZ_SANDBOX=1` times out on macos-15 arm64; without it the same build passes in 4 s).
-///   `1` still forces it on.
-/// - Windows and other architectures: Servo has no sandbox (`create_sandbox` panics), so the
-///   switch is ignored.
+/// - macOS x86_64: off. Servo's Seatbelt profile is unverified (CI has no Intel Mac runner); `1`
+///   still forces it on.
+/// - macOS arm64, Windows and other architectures: Servo 0.9.0 has no sandbox. `create_sandbox`
+///   panics on aarch64 (servo.rs:1522-1534), which CI saw in the content process on macos-15
+///   arm64 with `FRIEBROGZ_SANDBOX=1`, so the switch is ignored there.
 ///
 /// The sandbox only applies in multiprocess mode. Only the browser process reads this; content
 /// processes receive `Opts` over IPC.
@@ -100,7 +100,7 @@ pub const SANDBOX_ENV: &str = "FRIEBROGZ_SANDBOX";
 enum SandboxPlatform {
     /// gaol with namespaces, chroot and seccomp. On by default if the probe passes.
     LinuxX86_64,
-    /// gaol with Seatbelt. Pages do not load with it, so off unless forced.
+    /// gaol with Seatbelt, Intel Macs only. Unverified, so off unless forced.
     MacOs,
     /// No sandbox in Servo.
     Unsupported,
@@ -108,7 +108,7 @@ enum SandboxPlatform {
 
 const SANDBOX_PLATFORM: SandboxPlatform = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     SandboxPlatform::LinuxX86_64
-} else if cfg!(target_os = "macos") {
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
     SandboxPlatform::MacOs
 } else {
     SandboxPlatform::Unsupported

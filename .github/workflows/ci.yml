@@ -125,13 +125,14 @@ jobs:
 
       # FRIEBROGZ_SANDBOX unset: the default path. The browser probes Servo's sandbox and falls
       # back to unsandboxed content processes when the runner blocks user namespaces.
+      # xvfb-run runs the program with `2>&1`, so its stderr arrives on stdout: log both.
       - name: Smoke test
         timeout-minutes: 5
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           RUST_LOG: "warn,friebrogz_platform=info"
         run: |
-          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log ||
+          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 > smoke.log 2>&1 ||
             { packaging/annotate-log.sh error "linux smoke test" smoke.log; exit 1; }
           # Public record of what the sandbox probe decided on this runner.
           grep -i 'sandbox' smoke.log > smoke-probe.log || true
@@ -153,7 +154,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           FRIEBROGZ_SANDBOX: "1"
         run: |
-          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke-sandbox.log ||
+          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 > smoke-sandbox.log 2>&1 ||
             { packaging/annotate-log.sh warning "linux sandbox smoke test" smoke-sandbox.log; exit 1; }
 
   macos:
@@ -227,16 +228,6 @@ jobs:
           name: smoke-log-macos
           path: smoke*.log
           if-no-files-found: ignore
-
-      # Informational: does Servo's Seatbelt sandbox work on this runner?
-      - name: Smoke test with sandbox (informational)
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          FRIEBROGZ_SANDBOX: "1"
-        run: |
-          "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke-sandbox.log ||
-            { packaging/annotate-log.sh warning "macos sandbox smoke test" smoke-sandbox.log; exit 1; }
 
       - name: Detach smoke volume
         if: always()

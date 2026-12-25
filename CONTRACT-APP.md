@@ -183,7 +183,7 @@ pub mod config {
     pub fn servo_preferences(settings: &Settings, paths: &Paths) -> servo::Preferences;
     /// multiprocess per settings.process_mode; sandbox per FRIEBROGZ_SANDBOX (`1` on, `0` off,
     /// unset = platform default: Linux x86_64 on when `sandbox::probe()` passes, else off with a
-    /// warning; macOS off; Windows none; multiprocess only);
+    /// warning; macOS x86_64 off (unverified); macOS arm64 and Windows none; multiprocess only);
     /// config_dir = paths.servo_dir(); hard_fail false.
     pub fn servo_opts(settings: &Settings, paths: &Paths) -> servo::Opts;
 }
