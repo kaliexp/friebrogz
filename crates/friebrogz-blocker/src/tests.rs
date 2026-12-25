@@ -280,3 +280,11 @@ fn hide_script_embeds_parameters_safely() {
     assert!(js.contains("blocker.hide"));
     assert!(!js.contains("__RPC_BASE__") && !js.contains("__TOKEN__") && !js.contains("__EXCEPTIONS__"));
 }
+
+#[test]
+fn http_fetch_refuses_non_https_urls_without_touching_the_network() {
+    for url in ["http://example.com/list.txt", "ftp://example.com/list.txt", "file:///etc/passwd", "list.txt", ""] {
+        let err = HttpFetch.get(url).unwrap_err();
+        assert!(err.contains("non-HTTPS"), "{url:?}: {err}");
+    }
+}

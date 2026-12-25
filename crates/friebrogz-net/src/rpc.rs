@@ -151,6 +151,11 @@ pub enum Reply {
     Hold,
 }
 
+/// Longest request URL `dispatch` looks at. The payload travels in the URL, so this bounds how
+/// much a page can make the main thread decode (legitimate calls stay far below it). Checked
+/// before the query is parsed, so a caller without a valid token cannot trigger the decoding.
+pub const MAX_RPC_URL_BYTES: usize = 8 * 1024 * 1024;
+
 /// What `dispatch` decided for one request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -175,6 +180,9 @@ pub fn dispatch(
     let done = |status: u16, body: Vec<u8>| Answer::Done(status, body);
     if url.path() != "/rpc" {
         return done(404, Vec::new());
+    }
+    if url.as_str().len() > MAX_RPC_URL_BYTES {
+        return done(200, response_body(Err("request too large".to_owned())));
     }
     let (mut t, mut m, mut p, mut c) = (None, None, None, None);
     for (k, v) in url.query_pairs() {
@@ -400,6 +408,19 @@ mod tests {
         let mut handler = |_: &Principal, _: &str, _: Value, _: &str| Reply::Hold;
         let answer = dispatch(&url, &tokens, &mut limiter(), Instant::now(), &mut handler);
         assert_eq!(answer, Answer::Hold);
+    }
+
+    #[test]
+    fn oversized_urls_are_refused_before_the_query_is_parsed() {
+        let mut tokens = Tokens::new();
+        let ext = tokens.token_for("abc");
+        let padding = "A".repeat(MAX_RPC_URL_BYTES);
+        for token in [ext.as_str(), "deadbeef"] {
+            let url = format!("https://friebrogz.internal/rpc?t={token}&m=x&p={padding}");
+            let (status, body, seen) = call(&url, &tokens, &mut limiter());
+            assert_eq!((status, body), (200, json!({"err": "request too large"})));
+            assert!(seen.is_empty(), "the handler must not run");
+        }
     }
 
     #[test]
