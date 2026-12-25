@@ -140,7 +140,7 @@ pub struct Model {
 impl Model {
     pub fn from_session(session: Session) -> Model {
         let now = Instant::now();
-        let next_tab_id = session.max_tab_id() + 1;
+        let next_tab_id = session.max_tab_id().saturating_add(1);
         let mut tabs: HashMap<u64, Tab> = HashMap::new();
 
         let mut essentials = Vec::new();
@@ -177,7 +177,7 @@ impl Model {
 
         let active_workspace = session.active_workspace.min(workspaces.len() - 1);
         let active = workspaces[active_workspace].last_active;
-        let next_workspace_id = workspaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+        let next_workspace_id = workspaces.iter().map(|w| w.id).max().unwrap_or(0).saturating_add(1);
         Model {
             tabs,
             workspaces,
@@ -228,7 +228,7 @@ impl Model {
 
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        self.next_tab_id = id.saturating_add(1);
         id
     }
 
@@ -417,7 +417,7 @@ impl Model {
     pub fn new_workspace(&mut self) -> usize {
         let n = self.workspaces.len();
         let id = self.next_workspace_id;
-        self.next_workspace_id += 1;
+        self.next_workspace_id = id.saturating_add(1);
         self.workspaces.push(Workspace {
             id,
             name: format!("Workspace {}", n + 1),
@@ -796,6 +796,46 @@ mod tests {
     #[test]
     fn ordered_ids_lists_essentials_first() {
         assert_eq!(model().ordered_ids(), vec![9, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A hand-edited or damaged session file can repeat a tab id. The first record wins, the
+    /// repeats are dropped, and every listed id exists exactly once.
+    #[test]
+    fn duplicate_tab_ids_in_a_session_are_dropped() {
+        let m = Model::from_session(Session {
+            essentials: vec![rec(1, false), rec(1, false)],
+            workspaces: vec![
+                ws(10, vec![rec(1, false), rec(2, true), rec(2, false)], Some(0)),
+                ws(11, vec![rec(2, false), rec(3, false)], Some(1)),
+            ],
+            ..Session::default()
+        });
+        assert_eq!(m.essentials, vec![1]);
+        assert_eq!(order(&m, 0), vec![2]);
+        assert_eq!(order(&m, 1), vec![3]);
+        assert_eq!(m.tabs.len(), 3);
+        let mut listed = m.essentials.clone();
+        for w in &m.workspaces {
+            listed.extend(&w.tabs);
+        }
+        listed.sort_unstable();
+        assert_eq!(listed, vec![1, 2, 3]);
+    }
+
+    /// Ids at the top of the `u64` range must not overflow (a panic in debug builds, a wrap to
+    /// an id that is already in use in release builds).
+    #[test]
+    fn ids_at_the_top_of_the_range_do_not_overflow() {
+        let mut m = Model::from_session(Session {
+            workspaces: vec![ws(u64::MAX, vec![rec(u64::MAX, false)], None)],
+            ..Session::default()
+        });
+        assert_eq!(m.peek_id(), u64::MAX);
+        let _ = m.alloc_id();
+        let _ = m.alloc_id();
+        m.new_workspace();
+        m.new_workspace();
+        assert_eq!(m.workspaces.len(), 3);
     }
 
     #[test]
