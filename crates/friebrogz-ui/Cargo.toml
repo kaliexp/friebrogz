@@ -9,9 +9,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-egui = "0.34.3"
-egui-phosphor = "0.12"
-friebrogz-core = { path = "../friebrogz-core" }
+egui = { workspace = true }
+egui-phosphor = { workspace = true }
+friebrogz-core = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
