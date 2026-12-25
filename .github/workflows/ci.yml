@@ -127,7 +127,9 @@ jobs:
         timeout-minutes: 5
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-        run: xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log
+        run: |
+          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log ||
+            { packaging/annotate-log.sh error "linux smoke test" smoke.log; exit 1; }
 
       - name: Upload smoke log
         if: failure()
@@ -144,7 +146,9 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           FRIEBROGZ_SANDBOX: "1"
-        run: xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke-sandbox.log || { tail -n 40 smoke-sandbox.log; exit 1; }
+        run: |
+          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke-sandbox.log ||
+            { packaging/annotate-log.sh warning "linux sandbox smoke test" smoke-sandbox.log; exit 1; }
 
   macos:
     needs: test
@@ -206,7 +210,9 @@ jobs:
 
       - name: Smoke test
         timeout-minutes: 5
-        run: '"$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log'
+        run: |
+          "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log ||
+            { packaging/annotate-log.sh error "macos smoke test" smoke.log; exit 1; }
 
       - name: Upload smoke log
         if: failure()
@@ -222,7 +228,9 @@ jobs:
         timeout-minutes: 5
         env:
           FRIEBROGZ_SANDBOX: "1"
-        run: '"$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke-sandbox.log || { tail -n 40 smoke-sandbox.log; exit 1; }'
+        run: |
+          "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke-sandbox.log ||
+            { packaging/annotate-log.sh warning "macos sandbox smoke test" smoke-sandbox.log; exit 1; }
 
       - name: Detach smoke volume
         if: always()
@@ -311,7 +319,10 @@ jobs:
           $null = $p.Handle  # keeps ExitCode readable after the process exits
           $p.WaitForExit()
           Get-Content smoke.log -Tail 40
-          if ($p.ExitCode -ne 0) { throw "smoke test exited with $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            bash packaging/annotate-log.sh error 'windows smoke test' smoke.log
+            throw "smoke test exited with $($p.ExitCode)"
+          }
 
       - name: Upload smoke log
         if: failure()
