@@ -320,7 +320,8 @@ jobs:
           $p.WaitForExit()
           Get-Content smoke.log -Tail 40
           if ($p.ExitCode -ne 0) {
-            bash packaging/annotate-log.sh error 'windows smoke test' smoke.log
+            # Plain `bash` in pwsh can resolve to the WSL stub in System32; use Git Bash.
+            & "$env:ProgramFiles\Git\bin\bash.exe" packaging/annotate-log.sh error 'windows smoke test' smoke.log
             throw "smoke test exited with $($p.ExitCode)"
           }
 
