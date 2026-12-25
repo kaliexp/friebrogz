@@ -1,0 +1,242 @@
+# Friebrogz CI on GitHub-hosted runners (ubuntu-24.04, macos-14 arm64, windows-2022).
+#
+# Caches: the repository cache limit is 10 GB. A Servo target dir is large, so rust-cache saves
+# only from main (save-if); PRs and tags restore main's cache. rust-cache cleans the target dir
+# before saving (workspace crates and non-dependency files are dropped, `production` is treated
+# as a profile because it contains build/.fingerprint/deps), and compresses it. If the three OS
+# caches together exceed 10 GB, GitHub evicts the least recently used one.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Release version: the tag without its "v" on tag builds, otherwise the Cargo.toml version
+  # (packaging/lib.sh falls back to cargo metadata when this is empty).
+  FRIEBROGZ_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install --profile minimal -c clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Library crates do not depend on Servo, so this stays fast.
+      - name: Test
+        run: cargo test --locked -p friebrogz-core -p friebrogz-blocker -p friebrogz-ext -p friebrogz-ui
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -p friebrogz-core -p friebrogz-blocker -p friebrogz-ext -p friebrogz-ui -- -D warnings
+
+  linux:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      # A hosted runner has about 14 GB free; the Servo build needs more.
+      # Same step and options as servo 0.9.0 .github/workflows/linux-common.yml.
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          large-packages: false
+          swap-storage: false
+
+      # Package list: servo 0.9.0 python/servo/platform/linux_packages/apt/apt_common.txt, installed
+      # the way python/servo/platform/linux.py does (packages missing from the distro are skipped).
+      # GStreamer (-dev + plugins) is required here: friebrogz enables servo/media-gstreamer on Linux.
+      # lld is added for faster linking (not part of servo's list).
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          wanted="build-essential ca-certificates ccache clang cmake curl g++ git gperf libdbus-1-dev
+            libfreetype6-dev libgl1-mesa-dri libgles2-mesa-dev libglib2.0-dev gstreamer1.0-plugins-good
+            gstreamer1.0-plugins-bad libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-ugly
+            gstreamer1.0-plugins-base libgstreamer-plugins-base1.0-dev gstreamer1.0-libav
+            libgstrtspserver-1.0-dev gstreamer1.0-tools libges-1.0-dev libharfbuzz-dev liblzma-dev
+            libudev-dev libunwind-dev libvulkan1 libx11-dev libxcb-render0-dev libxcb-shape0-dev
+            libxcb-xfixes0-dev libxmu-dev libxmu6 libegl1-mesa-dev llvm-dev m4 xorg-dev
+            libxkbcommon0 libxkbcommon-x11-0 lld"
+          sudo apt-get update
+          pkgs=()
+          for p in $wanted; do
+            if apt-cache show "$p" >/dev/null 2>&1; then pkgs+=("$p"); else echo "skipping unavailable package: $p"; fi
+          done
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # lld comes from .cargo/config.toml ([target.x86_64-unknown-linux-gnu] rustflags).
+      - name: Build
+        run: cargo build --locked --profile production -p friebrogz
+
+      - name: Package
+        run: packaging/linux/package.sh target/production dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: friebrogz-linux
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: test
+    runs-on: macos-14
+    timeout-minutes: 180
+    env:
+      # Matches LSMinimumSystemVersion in the app bundle.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      # XProtect can flag the dmg created during packaging and make hdiutil fail.
+      # Same workaround as servo 0.9.0 .github/workflows/macos.yml.
+      - name: Kill XProtectBehaviorService
+        run: sudo pkill -9 XProtect >/dev/null || true
+
+      - uses: actions/checkout@v4
+
+      # servo 0.9.0 python/servo/platform/Brewfile (cmake, pkg-config), installed by
+      # python/servo/platform/macos.py. servo's macOS GStreamer pkg is only needed for the
+      # opt-in `media` feature, so it is skipped.
+      - name: Install build dependencies
+        run: brew install cmake pkg-config
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo build --locked --profile production -p friebrogz
+
+      - name: Package
+        run: packaging/macos/package.sh target/production dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: friebrogz-macos
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: test
+    runs-on: windows-2022
+    timeout-minutes: 240
+    defaults:
+      run:
+        # Git for Windows bash; the packaging script needs it.
+        shell: bash
+    env:
+      # servo's windows.yml (capi job) builds mozangle with clang-cl.
+      CC: clang-cl.exe
+      CXX: clang-cl.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      # servo 0.9.0 python/servo/platform/windows/winget.json lists CMake, LLVM and Ninja
+      # (WiX is only for servo's MSI and is not needed). The hosted image already has them plus
+      # Visual Studio 2022 (MSVC) and Python; missing ones are installed with Chocolatey.
+      # moztools 4.0 is what python/servo/platform/windows.py downloads from servo-build-deps
+      # (DEPS_URL); mozangle's build reads it through MOZTOOLS_PATH.
+      # GStreamer is not installed: it is Linux-only for Friebrogz.
+      # The build uses servo's `no-wgl` feature (set by crates/friebrogz), i.e. ANGLE via mozangle on MSVC.
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --system core.longpaths true
+          foreach ($pkg in @(
+              @{ id = 'cmake'; cmd = 'cmake' },
+              @{ id = 'llvm'; cmd = 'clang-cl' },
+              @{ id = 'ninja'; cmd = 'ninja' })) {
+            if (-not (Get-Command $pkg.cmd -ErrorAction SilentlyContinue)) {
+              choco install $pkg.id -y --no-progress
+            }
+          }
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path $llvm) {
+            $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'moztools-4.0.zip'
+          Invoke-WebRequest -Uri 'https://github.com/servo/servo-build-deps/releases/download/msvc-deps/moztools-4.0.zip' -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          "MOZTOOLS_PATH=$(Join-Path $env:RUNNER_TEMP 'moztools-4.0')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo build --locked --profile production -p friebrogz
+
+      - name: Package
+        run: packaging/windows/package.sh target/production dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: friebrogz-windows
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: friebrogz-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --title "Friebrogz $TAG" --generate-notes "${flags[@]}"

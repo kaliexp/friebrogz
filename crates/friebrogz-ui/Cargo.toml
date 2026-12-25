@@ -1,0 +1,18 @@
+[package]
+name = "friebrogz-ui"
+description = "Friebrogz browser chrome: Zen-style sidebar, URL bar, start page, settings (egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+egui = "0.34.3"
+egui-phosphor = "0.12"
+friebrogz-core = { path = "../friebrogz-core" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+eframe = { version = "0.34.3", default-features = false, features = ["glow", "x11", "default_fonts"] }

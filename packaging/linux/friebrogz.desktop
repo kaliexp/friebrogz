@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Friebrogz
+GenericName=Web Browser
+Comment=A lightweight web browser built on Servo
+Exec=friebrogz %U
+Icon=friebrogz
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=friebrogz

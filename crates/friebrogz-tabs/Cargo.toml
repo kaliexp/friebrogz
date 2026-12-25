@@ -1,0 +1,26 @@
+[package]
+name = "friebrogz-tabs"
+description = "Friebrogz tabs, workspaces and essentials: WebView lifecycle, unloading, session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+friebrogz-core = { workspace = true }
+friebrogz-ui = { workspace = true }
+servo = { workspace = true }
+egui = { workspace = true }
+url = { workspace = true }
+log = { workspace = true }
+
+# The same servo-affecting block in every servo-using crate (CONTRACT-APP.md, "Build").
+[target.'cfg(target_os = "linux")'.dependencies]
+servo = { workspace = true, features = ["media-gstreamer"] }
+surfman = { workspace = true }
+[target.'cfg(not(windows))'.dependencies]
+servo-allocator = { workspace = true, features = ["use-jemalloc"] }
+[target.'cfg(windows)'.dependencies]
+servo = { workspace = true, features = ["no-wgl"] }

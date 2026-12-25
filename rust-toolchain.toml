@@ -1,0 +1,5 @@
+[toolchain]
+# Same toolchain Servo 0.9.0 is tested with (servo/rust-toolchain.toml).
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

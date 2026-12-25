@@ -1,0 +1,81 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/friebrogz",
+    "crates/friebrogz-core",
+    "crates/friebrogz-blocker",
+    "crates/friebrogz-ext",
+    "crates/friebrogz-ui",
+    "crates/friebrogz-tabs",
+    "crates/friebrogz-net",
+    "crates/friebrogz-platform",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+rust-version = "1.99"
+repository = "https://github.com/kaliexp/friebrogz"
+
+# Versions match what servo 0.9.0 / servoshell 0.9.0 use.
+[workspace.dependencies]
+friebrogz-core = { path = "crates/friebrogz-core" }
+friebrogz-blocker = { path = "crates/friebrogz-blocker" }
+friebrogz-ext = { path = "crates/friebrogz-ext" }
+friebrogz-ui = { path = "crates/friebrogz-ui" }
+friebrogz-tabs = { path = "crates/friebrogz-tabs" }
+friebrogz-net = { path = "crates/friebrogz-net" }
+friebrogz-platform = { path = "crates/friebrogz-platform" }
+# Every crate that depends on servo uses exactly this feature set plus the same target-specific
+# additions (see CONTRACT-APP.md), so `cargo check -p <one crate>` never rebuilds servo.
+servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "bundled", "clipboard", "js_jit", "multiprocess", "harfrust"] }
+servo-allocator = { version = "=0.9.0" }
+# X11 backend for surfman (WindowRenderingContext on X11/Xvfb), as servoshell enables it
+# (servo ports/servoshell/Cargo.toml). Requested from the Linux block of every servo-using crate.
+surfman = { version = "0.14.0", features = ["sm-x11"] }
+euclid = "0.22"
+winit = "0.30.13"
+egui = "0.34.3"
+egui-winit = { version = "0.34.3", default-features = false }
+egui_glow = "0.34.3"
+glow = "0.17.0"
+dpi = "0.1"
+keyboard-types = "0.8.3"
+raw-window-handle = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+url = "2.5"
+log = "0.4.32"
+env_logger = "0.11"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+rfd = "0.18.0"
+headers = "0.4"
+http = "1.4"
+tokio = "1"
+libc = "0.2"
+windows-sys = "0.61"
+mach2 = "0.7"
+tikv-jemalloc-sys = "0.6.1"
+base64 = "0.23"
+getrandom = "0.4"
+content-security-policy = "0.9"
+bytes = "1"
+dirs = "7.0"
+mime_guess = "2.0.5"
+
+[profile.release]
+# Servo is huge; keep release builds iterable. Distribution builds use `production`.
+debug = false
+incremental = false
+
+[profile.production]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Same as servo's workspace: keep jemalloc optimized even in dev builds.
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1

@@ -1,0 +1,23 @@
+[package]
+name = "friebrogz-blocker"
+description = "Friebrogz content blocker: adblock-rust engine, filter list updates, cosmetic filtering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Without the default `single-thread` feature the engine is Send + Sync, so it can be built on a
+# worker thread and handed to the UI thread.
+# `debug-info` only exposes per-list rule counts (used by `rule_count`); the engine is built with debug off.
+# `css-validation` makes the parser classify procedural filters (`:has-text()` etc.) instead of treating them as plain CSS.
+adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "debug-info", "css-validation"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4.32"
+
+[dev-dependencies]
+tempfile = "3"

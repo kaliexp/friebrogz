@@ -1,0 +1,40 @@
+[package]
+name = "friebrogz-net"
+description = "Friebrogz network gate: RPC bridge, adblock, extension DNR, content injection, chrome-extension://"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+friebrogz-core = { workspace = true }
+friebrogz-ui = { workspace = true }
+friebrogz-blocker = { workspace = true }
+friebrogz-ext = { workspace = true }
+servo = { workspace = true }
+egui = { workspace = true }
+url = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+http = { workspace = true }
+headers = { workspace = true }
+content-security-policy = { workspace = true }
+image = { workspace = true }
+mime_guess = { workspace = true }
+net_traits = { package = "servo-net-traits", version = "=0.9.0" }
+
+# The same servo-affecting block in every servo-using crate (CONTRACT-APP.md, "Build").
+[target.'cfg(target_os = "linux")'.dependencies]
+servo = { workspace = true, features = ["media-gstreamer"] }
+surfman = { workspace = true }
+[target.'cfg(not(windows))'.dependencies]
+servo-allocator = { workspace = true, features = ["use-jemalloc"] }
+[target.'cfg(windows)'.dependencies]
+servo = { workspace = true, features = ["no-wgl"] }
+
+[dev-dependencies]
+tempfile = "3"

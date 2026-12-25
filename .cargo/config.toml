@@ -1,0 +1,3 @@
+[target.x86_64-unknown-linux-gnu]
+# Linking Servo with GNU ld takes minutes; lld takes seconds.
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
