@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dpi",
  "egui",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-blocker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adblock",
  "log",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "libc",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-ext"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "content-security-policy",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "egui",
  "friebrogz-core",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-tabs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "egui",
  "friebrogz-core",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "friebrogz-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui",
