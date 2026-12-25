@@ -20,6 +20,24 @@ use crate::util;
 /// Maximum number of dynamic rules per extension.
 pub const MAX_DYNAMIC_RULES: usize = 30_000;
 
+/// Maximum number of rules with a `regexFilter`: per static ruleset, and for the dynamic rules.
+/// Each compiled regex may use up to 1 MiB (`size_limit`), so an unbounded count would let one
+/// extension take gigabytes. Chrome allows 1000 per extension.
+pub const MAX_REGEX_RULES: usize = 1000;
+
+/// Whether a rule's JSON has a `regexFilter` condition (checked before it is compiled).
+fn is_regex_rule(v: &Value) -> bool {
+    v.get("condition")
+        .and_then(|c| c.get("regexFilter"))
+        .is_some()
+}
+
+/// Schemes a redirect may point to. `javascript:`, `file:`, `blob:` and the like are refused, both
+/// when the rule is parsed and for the final URL of a `regexSubstitution`.
+fn redirect_scheme_allowed(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "data" | "chrome-extension")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResourceType {
     MainFrame,
@@ -401,8 +419,11 @@ pub fn parse_rule(v: &Value) -> Result<Option<Rule>, String> {
             }
             if let Some(u) = r.get("url").and_then(Value::as_str) {
                 let url = Url::parse(u).map_err(|e| format!("rule {id}: bad redirect url: {e}"))?;
-                if url.scheme() == "javascript" {
-                    return Err(format!("rule {id}: javascript: redirects are not allowed"));
+                if !redirect_scheme_allowed(&url) {
+                    return Err(format!(
+                        "rule {id}: redirects to {}: URLs are not allowed",
+                        url.scheme()
+                    ));
                 }
                 Action::Redirect(Redirect::Url(url))
             } else if let Some(p) = r.get("extensionPath").and_then(Value::as_str) {
@@ -588,7 +609,7 @@ fn resolve_redirect(rule: &Rule, r: &Redirect, ctx: &Ctx, ext_id: &str) -> Optio
             Url::parse(&out).ok()?
         }
     };
-    (target.scheme() != "javascript" && target != *ctx.url).then_some(target)
+    (redirect_scheme_allowed(&target) && target != *ctx.url).then_some(target)
 }
 
 fn upgrade(url: &Url) -> Option<Url> {
@@ -618,7 +639,19 @@ fn rule_id(v: &Value) -> Option<u64> {
 
 fn compile_all(raw: &[Value], origin: &str) -> Vec<Rule> {
     let mut out = Vec::new();
+    let mut regex_rules = 0usize;
     for r in raw {
+        if is_regex_rule(r) {
+            regex_rules += 1;
+            if regex_rules > MAX_REGEX_RULES {
+                if regex_rules == MAX_REGEX_RULES + 1 {
+                    log::warn!(
+                        "{origin}: more than {MAX_REGEX_RULES} regexFilter rules, the rest are skipped"
+                    );
+                }
+                continue;
+            }
+        }
         match parse_rule(r) {
             Ok(Some(rule)) => out.push(rule),
             Ok(None) => {}
@@ -704,6 +737,9 @@ impl ExtDnr {
         }
         if raw.len() > MAX_DYNAMIC_RULES {
             return Err("Dynamic rule count exceeded".into());
+        }
+        if raw.iter().filter(|r| is_regex_rule(r)).count() > MAX_REGEX_RULES {
+            return Err("Dynamic regex rule count exceeded".into());
         }
         let data = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
         util::write_atomic(&self.dynamic_path, &data).map_err(|e| e.to_string())?;
@@ -829,5 +865,60 @@ mod tests {
         }
         let skipped = json!({"id": 1, "action": {"type": "modifyHeaders"}});
         assert!(parse_rule(&skipped).unwrap().is_none());
+    }
+
+    #[test]
+    fn redirects_only_to_allowed_schemes() {
+        let refused = [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "blob:https://a.test/x",
+            "about:blank",
+            "view-source:https://a.test/",
+        ];
+        for target in refused {
+            let rule = json!({"id": 1, "action": {"type": "redirect", "redirect": {"url": target}}});
+            assert!(parse_rule(&rule).is_err(), "{target} must be refused");
+        }
+        let allowed = [
+            "https://a.test/",
+            "http://a.test/",
+            "data:text/plain,x",
+            "chrome-extension://abc/x.js",
+        ];
+        for target in allowed {
+            let rule = json!({"id": 1, "action": {"type": "redirect", "redirect": {"url": target}}});
+            assert!(parse_rule(&rule).unwrap().is_some(), "{target} must be accepted");
+        }
+    }
+
+    fn regex_rules(count: usize) -> Vec<Value> {
+        (1..=count as u64)
+            .map(|id| {
+                json!({"id": id, "action": {"type": "block"},
+                       "condition": {"regexFilter": "^https://a\\.test/"}})
+            })
+            .collect()
+    }
+
+    #[test]
+    fn static_regex_rules_are_capped() {
+        let compiled = compile_all(&regex_rules(MAX_REGEX_RULES + 5), "test");
+        assert_eq!(compiled.len(), MAX_REGEX_RULES);
+
+        // Rules without a regexFilter are not counted against the cap.
+        let mut raw = regex_rules(MAX_REGEX_RULES);
+        raw.push(json!({"id": 5000, "action": {"type": "block"}, "condition": {"urlFilter": "x"}}));
+        assert_eq!(compile_all(&raw, "test").len(), MAX_REGEX_RULES + 1);
+    }
+
+    #[test]
+    fn dynamic_regex_rules_are_capped() {
+        let mut dnr = ExtDnr::default();
+        let err = dnr
+            .update_dynamic(&regex_rules(MAX_REGEX_RULES + 1), &[])
+            .unwrap_err();
+        assert!(err.contains("regex rule count"), "{err}");
+        assert!(dnr.dynamic_rules().is_empty(), "a refused update changes nothing");
     }
 }

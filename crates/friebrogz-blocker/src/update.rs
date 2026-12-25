@@ -16,6 +16,12 @@ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 impl Fetch for HttpFetch {
     fn get(&self, url: &str) -> Result<String, String> {
+        // Lists decide what the browser blocks and hides, so a plain-HTTP list could be replaced
+        // on the way. Only the requested URL is checked here; a redirect from https to http is
+        // not (ureq's `https_only` option would cover it).
+        if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+            return Err(format!("refusing to download a filter list over a non-HTTPS URL: {url}"));
+        }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(90)))
             .build()
