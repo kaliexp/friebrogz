@@ -8,7 +8,7 @@ The application. Depends on every other crate and on Servo. Read the root `AGENT
    allocator, call `servo::run_content_process`, return. Nothing else may run first.
 2. Browser process: configure the allocator, install the logger (not `Servo::setup_logging`; it
    panics when a logger exists), install the rustls `aws-lc-rs` provider once, then `run()`.
-3. `run()` parses args (`args.rs`: `friebrogz [--profile <dir>] [url-or-path]`), builds `Paths`, loads
+3. `run()` parses args (`args.rs`: `friebrogz [--profile <dir>] [--smoke-test [--smoke-timeout <secs>]] [url-or-path]`), builds `Paths`, loads
    `Settings`, `Session` and `History`, creates the event loop, `Net`, `Tabs` and the memory
    `Monitor`, and runs `App`.
 
@@ -24,6 +24,8 @@ The application. Depends on every other crate and on Servo. Read the root `AGENT
 | `gfx.rs`, `window.rs` | egui on the window's GL context, WebView compositing, native window and rendering contexts. Ported from servoshell. |
 | `facts.rs` | What the last drawn frame said about where the page is and who owns the pointer. |
 | `popup.rs` | Extension popup: a WebView in its own offscreen rendering context drawn in an egui area. |
+| `background.rs` | Hidden WebViews for extension backgrounds; `Net::background_commands` decides when they start and stop. |
+| `smoke.rs` | `--smoke-test`: loads a JS page on a throwaway profile, prints `smoke: ok` or `smoke: timeout` and exits. CI runs it on the packaged build. |
 | `timers.rs` | Deadlines for periodic jobs (saves, tab policy, delayed allocator purge). Pure bookkeeping. |
 | `events.rs` | `UserEvent` and `Waker`: how other threads wake the event loop. |
 

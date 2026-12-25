@@ -15,7 +15,7 @@ Use a fresh `--profile` directory for each check. The default log level is `warn
 | 3 | A user-content update made inside `load_web_resource` applies to the document being fetched | `rebuild_content` runs on `Pass` for a main-frame http(s) request, before the request is released. | not run |
 | 4 | `Destination::Document` is only for main frames; iframes are `IFrame` | `classify.rs` maps `Document` to `MainFrame` and `IFrame`/`Frame` to `SubFrame`; `decide` also checks `is_for_main_frame`. Unit-tested mapping only. | not run |
 | 5 | Several `OffscreenRenderingContext`s from one `WindowRenderingContext` | Tabs share one (`window.rs`); the popup creates its own (`popup.rs`, `offscreen_context`). | not run |
-| 6 | `Opts` for multiprocess and sandbox, and content processes spawn from this binary | `config.rs` `servo_opts`; `main.rs` handles `--content-process` first. Sandbox is off unless `FRIEBROGZ_SANDBOX=1`. | not run |
+| 6 | `Opts` for multiprocess and sandbox, and content processes spawn from this binary | `config.rs` `servo_opts`; `main.rs` handles `--content-process` first. Linux x86_64: the sandbox is on when the startup probe passes. CI smoke-tests the packaged build on Linux, macOS and Windows (`--smoke-test`). | 2026-12-25, `4e03d47`, Linux x86_64 under Xvfb: `--smoke-test` passed, probe "ok" in 8.2 ms. On GitHub's ubuntu-24.04 runner the probe fails (user namespaces blocked) and pages run unsandboxed. |
 | 7 | jemalloc `malloc_conf` takes effect; `background_thread` works on macOS | `_rjem_malloc_conf` export in `memory.rs`; `friebrogz-platform/tests/jemalloc_conf.rs` reads the options back. That crate depends on Servo, so the CI `test` job does not run it. | not run |
 | 8 | The `chrome-extension` scheme registers and is secure and fetchable | `Net::protocol_registry` registers the handler (`app.rs` passes it to Servo); the handler returns `true` for `is_secure` and `is_fetchable`. | not run |
 | 9 | A restored tab loses back/forward history | The session keeps the history list, but only the current URL is loaded. See the note below. | not run |
@@ -47,8 +47,9 @@ frames are told apart. The code does not log the classification.
 a video. Expected: the popup renders, the video keeps playing, closing the popup does not blank the page.
 
 **6. Processes.** Start normally and run `ps` (or Task Manager). Expected: one browser process and at
-least one `friebrogz --content-process …` child. Start with `FRIEBROGZ_SANDBOX=1` on Linux; the
-README says pages fail to load there, confirm and record the glibc version. Switch to single-process
+least one `friebrogz --content-process …` child. On Linux, start with
+`RUST_LOG=warn,friebrogz_platform=info` and check the `sandbox probe took … ms` line; with "ok",
+`grep -E 'Seccomp|NoNewPrivs' /proc/<child pid>/status` shows `2` and `1`. Switch to single-process
 in settings and restart; expected: no child processes.
 
 **7. jemalloc.** On Linux and macOS run `cargo test -p friebrogz-platform --test jemalloc_conf`
