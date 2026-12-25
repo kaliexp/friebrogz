@@ -220,6 +220,19 @@ mod tests {
     }
 
     #[test]
+    fn file_with_a_utf8_bom_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"search_engine":"google","ui":{"compact_mode":true}}"#);
+        fs::write(&path, bytes).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.search_engine, "google");
+        assert!(s.ui.compact_mode);
+        assert!(path.exists(), "the file is kept, not moved to .bak");
+    }
+
+    #[test]
     fn partial_file_fills_defaults() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.json");

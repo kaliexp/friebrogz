@@ -17,7 +17,7 @@ version=$(friebrogz_version "$root")
 arch=$(uname -m)
 name="friebrogz-$version-linux-$arch"
 bin="$profile_dir/friebrogz"
-[ -f "$bin" ] || { echo "missing binary: $bin" >&2; exit 1; }
+[ -f "$bin" ] || die "missing binary: $bin"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

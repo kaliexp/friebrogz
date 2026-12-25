@@ -4,15 +4,21 @@
 //! Package signatures (CRX2/CRX3) are not verified in v1: installing a package is an explicit
 //! user action, and the CRX header is only used to learn the extension ID.
 
+pub mod alarms;
+pub mod background;
 mod content;
 pub mod dnr;
+mod hub;
 pub mod i18n;
 mod js;
+pub mod lifecycle;
 pub mod manifest;
+pub mod messaging;
 pub mod package;
 pub mod pattern;
 mod rpc;
 pub mod storage;
+pub mod tabinfo;
 mod util;
 
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +37,8 @@ use dnr::{Ctx, Decision, ExtDnr};
 pub use dnr::{NetAction, NetRequest};
 use i18n::Messages;
 use storage::Storage;
+pub use hub::{BgCommand, EXEC_URL_PLACEHOLDER, caller_ctx, unix_ms};
+pub use tabinfo::TabEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extension {
@@ -47,6 +55,11 @@ pub struct Extension {
     pub popup: Option<String>,
     pub permissions: Vec<String>,
     pub host_permissions: Vec<String>,
+    /// `background` entry, run lazily in a hidden WebView.
+    pub background: Option<background::Background>,
+    /// The manifest declares an `action`, `browser_action` or `page_action`: the extension has
+    /// a toolbar button, with or without a popup.
+    pub has_action: bool,
 }
 
 #[derive(Debug)]
@@ -97,11 +110,28 @@ pub struct TabInfo {
     pub title: String,
 }
 
+/// Which kind of context a bridge call comes from. Decided by the browser from the WebView
+/// that issued the request, never from what the page says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Caller {
+    /// Library callers and tests: not restricted.
+    #[default]
+    Unknown,
+    Background,
+    Popup,
+    /// A content script, which runs in the page's own JS world.
+    Content,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RpcContext {
     pub tab: Option<TabInfo>,
     pub active_tab: Option<TabInfo>,
     pub sender_url: String,
+    pub caller: Caller,
+    /// The page's own key for its document (`t<key>` top frame, `s<key>` other); it only
+    /// separates documents of one tab, the tab itself comes from the browser.
+    pub ctx_key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +139,10 @@ pub enum Effect {
     OpenTab { url: String, active: bool },
     ClosePopup,
     UpdateActiveTab { url: String },
+    CloseTab { tab: u64 },
+    /// Run `script` in the page of `tab`. The text contains `EXEC_TOKEN_PLACEHOLDER`, which the
+    /// host replaces with the one-shot token the script reports its result with.
+    EvalInTab { tab: u64, eid: u64, script: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +161,7 @@ pub(crate) struct ExtData {
     pub(crate) dnr: ExtDnr,
     pub(crate) badge: HashMap<Option<u64>, String>,
     pub(crate) unpacked: bool,
+    pub(crate) bg: hub::BgData,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -143,6 +178,9 @@ pub struct ExtensionManager {
     data: HashMap<String, ExtData>,
     state: State,
     unpacked: Vec<PathBuf>,
+    tabs: Vec<TabEntry>,
+    tabs_seen: bool,
+    commands: Vec<BgCommand>,
 }
 
 fn stamp() -> String {
@@ -187,6 +225,9 @@ impl ExtensionManager {
             data: HashMap::new(),
             state,
             unpacked,
+            tabs: Vec::new(),
+            tabs_seen: false,
+            commands: Vec::new(),
         };
         let mut packed = Vec::new();
         if let Ok(rd) = fs::read_dir(extensions_dir) {
@@ -259,6 +300,7 @@ impl ExtensionManager {
             self.state.enabled.get(id).copied().unwrap_or(true),
         );
         let data = ExtData {
+            bg: hub::BgData::load(id, &raw, unpacked, &self.storage_dir),
             scripts: content::parse_content_scripts(&raw),
             war: WebAccessible::parse(&localized),
             storage: Storage::load(self.storage_dir.join(format!("{id}.json"))),
@@ -290,15 +332,20 @@ impl ExtensionManager {
             popup: manifest::popup(localized),
             permissions,
             host_permissions,
+            background: background::parse(raw),
+            has_action: ["action", "browser_action", "page_action"]
+                .iter()
+                .any(|k| raw.get(*k).is_some_and(Value::is_object)),
         }
     }
 
     /// Adds or replaces an extension, keeping the list position of a replaced one.
     fn register(&mut self, ext: Extension, data: ExtData) {
-        if let Some(mut old) = self.data.remove(&ext.id)
-            && let Err(e) = old.storage.flush()
-        {
-            log::warn!("flushing storage of {}: {e}", ext.id);
+        if let Some(mut old) = self.data.remove(&ext.id) {
+            if let Err(e) = old.storage.flush() {
+                log::warn!("flushing storage of {}: {e}", ext.id);
+            }
+            self.retire_background(&ext.id, &mut old);
         }
         match self.list.iter().position(|e| e.id == ext.id) {
             Some(i) => self.list[i] = ext.clone(),
@@ -406,6 +453,7 @@ impl ExtensionManager {
         match self.build(&final_dir, &id, false) {
             Ok((ext, data)) => {
                 self.register(ext, data);
+                self.arm_install(&id);
                 Ok(id)
             }
             Err(e) => {
@@ -434,6 +482,7 @@ impl ExtensionManager {
         }
         let (ext, data) = self.build(&dir, &id, true)?;
         self.register(ext, data);
+        self.arm_install(&id);
         if !self.unpacked.contains(&dir) {
             self.unpacked.push(dir);
         }
@@ -457,9 +506,11 @@ impl ExtensionManager {
             return Err(e.into());
         }
         let ext = self.list.remove(pos);
-        if let Some(d) = self.data.remove(id) {
+        if let Some(mut d) = self.data.remove(id) {
             let _ = fs::remove_file(d.storage.path());
             d.dnr.remove_files();
+            d.bg.remove_files();
+            self.retire_background(id, &mut d);
         }
         if unpacked {
             self.unpacked.retain(|p| *p != ext.dir);
@@ -480,6 +531,7 @@ impl ExtensionManager {
         ext.enabled = enabled;
         self.state.enabled.insert(id.to_string(), enabled);
         self.save_state()?;
+        self.enabled_changed(id, enabled);
         Ok(())
     }
 
@@ -557,6 +609,28 @@ impl ExtensionManager {
         })
     }
 
+    /// Script for the hidden background page: the page shim plus the worker globals
+    /// (`self`, `importScripts`, `install`/`activate`). Empty for extensions without one.
+    pub fn background_shim(&self, ext_id: &str, rpc_base: &str, token: &str) -> String {
+        let Some((ext, d)) = self.enabled_with_data(ext_id) else {
+            return String::new();
+        };
+        let Some(bg) = &ext.background else {
+            return String::new();
+        };
+        js::background_shim(
+            &js::ScriptCtx {
+                id: &ext.id,
+                lang: &self.lang,
+                messages: &d.messages,
+                manifest: &d.localized,
+                rpc_base,
+                token,
+            },
+            bg.is_worker(),
+        )
+    }
+
     /// Evaluates declarativeNetRequest rules of all enabled extensions.
     ///
     /// Per extension the best rule wins (see [`dnr`]). Across extensions any block wins, then the
@@ -611,6 +685,11 @@ impl ExtensionManager {
                 return None;
             }
         }
+        if rel == background::GENERATED_PAGE
+            && let Some(html) = ext.background.as_ref().and_then(background::generated_page)
+        {
+            return Some((html.into_bytes(), "text/html".into()));
+        }
         let file = util::resolve_in(&ext.dir, &rel)?;
         if !file.is_file() {
             return None;
@@ -640,6 +719,7 @@ impl ExtensionManager {
                 log::warn!("flushing storage of {id}: {e}");
                 first.get_or_insert(e);
             }
+            d.bg.save_if_dirty();
         }
         first.map_or(Ok(()), Err)
     }

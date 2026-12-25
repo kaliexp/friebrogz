@@ -19,7 +19,7 @@ use friebrogz_core::session::{Session, WindowGeometry};
 use friebrogz_core::settings::{Settings, Theme};
 use friebrogz_core::sysmem::Pressure;
 use friebrogz_core::tab_policy::Policy;
-use friebrogz_net::{LoadCtx, Net, NetEffect, TabCtx};
+use friebrogz_net::{BgCommand, LoadCtx, Net, NetEffect, TabCtx, TabEntry as ExtTab, View};
 use friebrogz_platform::dialogs::{DialogRequest, Dialogs};
 use friebrogz_platform::memory::{self, Monitor};
 use friebrogz_tabs::{Tabs, WebViewHost};
@@ -40,6 +40,10 @@ use crate::facts::FrameFacts;
 use crate::popup::Popup;
 use crate::timers::Timers;
 use crate::window::{self, NativeWindow};
+
+#[path = "background.rs"]
+mod background;
+use background::BackgroundHost;
 
 pub const ENGINE: &str = "Servo 0.9.0";
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -80,6 +84,7 @@ pub struct Shell {
     // Servo itself (it waits for its processes to exit), then the GL contexts, then the window.
     pub tabs: RefCell<Tabs>,
     pub popup: RefCell<Option<Popup>>,
+    pub background: BackgroundHost,
     pub dialogs: RefCell<Dialogs>,
     pub net: Net,
     pub delegate: Rc<Delegate>,
@@ -104,6 +109,7 @@ pub struct Shell {
     pub ime: Cell<Option<EmbedderControlId>>,
     webview_of_tab: RefCell<HashMap<u64, WebViewId>>,
     pending: RefCell<Vec<NetEffect>>,
+    last_ext_tabs: RefCell<Vec<friebrogz_tabs::TabEntry>>,
     history_dirty: Cell<bool>,
     geometry: Cell<Option<WindowGeometry>>,
     last_title: RefCell<String>,
@@ -123,6 +129,8 @@ impl Shell {
         let NativeWindow { window, window_context, tab_context } = native;
         let shell = Rc::new_cyclic(|weak| Shell {
             tabs: RefCell::new(init.tabs),
+            background: BackgroundHost::default(),
+            last_ext_tabs: RefCell::new(Vec::new()),
             popup: RefCell::new(None),
             dialogs: RefCell::new(Dialogs::new()),
             net: init.net,
@@ -342,9 +350,15 @@ impl Shell {
     pub fn open_popup(&self, ext_id: String, anchor: Rect) {
         self.close_popup();
         let Some(url) = self.net.popup_url(&ext_id) else {
-            log::warn!("extension {ext_id} has no popup");
+            // A toolbar button without a popup: the click goes to the extension's background.
+            let tab = self.tabs.borrow().active_tab();
+            if !self.net.action_clicked(&ext_id, tab) {
+                log::warn!("extension {ext_id} has no popup and does not listen for action clicks");
+            }
+            self.request_redraw();
             return;
         };
+        self.net.popup_opened(&ext_id);
         let popup = Popup::open(self, ext_id, url, anchor);
         *self.popup.borrow_mut() = Some(popup);
         self.request_redraw();
@@ -354,6 +368,7 @@ impl Shell {
         let popup = self.popup.borrow_mut().take();
         if let Some(popup) = popup {
             self.dialogs.borrow_mut().remove_webview(popup.webview.id());
+            self.net.popup_closed(&popup.ext_id);
             self.request_redraw();
         }
     }
@@ -380,6 +395,21 @@ impl Shell {
                 NetEffect::RefreshUi => {
                     self.mark_views_stale();
                     self.request_redraw();
+                },
+                NetEffect::CloseTab(tab) => {
+                    self.tabs.borrow_mut().close(self, tab);
+                    self.after_tab_change();
+                },
+                NetEffect::EvalInTab { tab, script } => {
+                    let webview = self.tabs.borrow().webview(tab);
+                    match webview {
+                        Some(webview) => webview.evaluate_javascript(script, |result| {
+                            if let Err(err) = result {
+                                log::debug!("injected script: {err:?}");
+                            }
+                        }),
+                        None => log::debug!("tab {tab} has no page to inject into"),
+                    }
                 },
             }
         }
@@ -409,6 +439,7 @@ impl Shell {
 
     pub fn on_title_changed(&self, webview: WebView, title: Option<String>) {
         let Some(tab) = self.tab_of(&webview) else { return };
+        crate::smoke::on_title(self.tabs.borrow().active_tab() == Some(tab), title.as_deref());
         if let (Some(title), Some(url)) = (title.as_deref(), webview.url()) &&
             matches!(url.scheme(), "http" | "https")
         {
@@ -467,6 +498,12 @@ impl Shell {
     }
 
     pub fn on_crashed(&self, webview: WebView, reason: String) {
+        if let Some(ext) = self.background.ext_of(webview.id()) {
+            log::error!("background of {ext} crashed: {reason}");
+            self.background.stop(&ext);
+            self.net.background_stopped(&ext, true);
+            return;
+        }
         if self.is_popup(webview.id()) {
             self.close_popup();
             return;
@@ -481,6 +518,11 @@ impl Shell {
     }
 
     pub fn on_closed(&self, webview: WebView) {
+        if let Some(ext) = self.background.ext_of(webview.id()) {
+            self.background.stop(&ext);
+            self.net.background_stopped(&ext, false);
+            return;
+        }
         if self.is_popup(webview.id()) {
             self.close_popup();
             return;
@@ -492,6 +534,9 @@ impl Shell {
     }
 
     pub fn on_new_frame_ready(&self, webview: WebView) {
+        if self.background.ext_of(webview.id()).is_some() {
+            return;
+        }
         if let Some(popup) = self.popup.borrow().as_ref() &&
             popup.webview.id() == webview.id()
         {
@@ -650,7 +695,47 @@ impl Shell {
             url: tabs.tab_url(id).unwrap_or_default(),
             title: tabs.tab_title(id).unwrap_or_default(),
         };
-        LoadCtx { tab: tabs.tab_of(webview).map(tab_ctx), active_tab: tabs.active_tab().map(tab_ctx) }
+        let view = if let Some(popup) = self.popup.borrow().as_ref().filter(|p| p.webview.id() == webview) {
+            View::Popup(popup.ext_id.clone())
+        } else if let Some(ext) = self.background.ext_of(webview) {
+            View::Background(ext)
+        } else {
+            View::Tab
+        };
+        LoadCtx { tab: tabs.tab_of(webview).map(tab_ctx), active_tab: tabs.active_tab().map(tab_ctx), view }
+    }
+
+    /// Extension work that follows every engine spin: the tab list, due alarms, background
+    /// starts and stops, and deliveries for the pages that wait for them.
+    pub fn drive_extensions(&self) {
+        let entries = self.tabs.borrow().entries();
+        if *self.last_ext_tabs.borrow() != entries {
+            let list = entries
+                .iter()
+                .map(|t| ExtTab {
+                    id: t.id,
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    active: t.active,
+                    pinned: t.pinned,
+                    audible: t.audible,
+                    loaded: t.loaded,
+                    loading: t.loading,
+                })
+                .collect();
+            self.net.sync_tabs(list);
+            *self.last_ext_tabs.borrow_mut() = entries;
+        }
+        self.net.fire_alarms();
+        for command in self.net.background_commands(Instant::now()) {
+            match command {
+                BgCommand::Start { ext_id, url } => self.background.start(self, &ext_id, url),
+                BgCommand::Stop { ext_id } => {
+                    self.background.stop(&ext_id);
+                },
+            }
+        }
+        self.net.pump();
     }
 
     // ----- periodic work -----
@@ -709,6 +794,7 @@ impl Shell {
     /// Saves everything and releases every page, so dropping the shell can stop Servo.
     pub fn shutdown(&self) {
         self.close_popup();
+        self.background.clear();
         self.note_geometry();
         self.save_session();
         self.history_dirty.set(true);

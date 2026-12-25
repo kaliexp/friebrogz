@@ -72,7 +72,7 @@ fn fill(template: &str, vars: &[(&str, String)]) -> String {
     out
 }
 
-fn shim_source(ctx: &ScriptCtx) -> String {
+fn shim_source(ctx: &ScriptCtx, kind: &str) -> String {
     fill(
         SHIM,
         &[
@@ -80,6 +80,7 @@ fn shim_source(ctx: &ScriptCtx) -> String {
             ("__FRIEBROGZ_TOKEN__", str_literal(ctx.token)),
             ("__FRIEBROGZ_ID__", str_literal(ctx.id)),
             ("__FRIEBROGZ_LANG__", str_literal(ctx.lang)),
+            ("__FRIEBROGZ_KIND__", str_literal(kind)),
             (
                 "__FRIEBROGZ_MESSAGES__",
                 literal(&i18n::to_js_value(ctx.messages)),
@@ -95,8 +96,53 @@ fn shim_source(ctx: &ScriptCtx) -> String {
 /// Script for `chrome-extension://` pages: defines `window.chrome`, `window.browser` and maps
 /// `window.close()` to the `window.close` RPC.
 pub fn page_shim(ctx: &ScriptCtx) -> String {
+    extension_page_shim(ctx, "popup", "")
+}
+
+/// Script for the hidden background page. A service worker also gets what worker scripts
+/// expect from `self`: `importScripts`, `skipWaiting`, `clients`, `registration`, and the
+/// `install` and `activate` events once the script has run.
+pub fn background_shim(ctx: &ScriptCtx, worker: bool) -> String {
+    extension_page_shim(ctx, "background", if worker { WORKER_GLOBALS } else { "" })
+}
+
+const WORKER_GLOBALS: &str = r#"
+var $XHR = $w.XMLHttpRequest, $URL = $w.URL, $indirectEval = eval;
+$def('importScripts', function () {
+  var i, url, xhr;
+  for (i = 0; i < arguments.length; i++) {
+    url = new $URL(String(arguments[i]), $w.location.href).href;
+    xhr = new $XHR();
+    try { xhr.open('GET', url, false); xhr.send(); } catch (e) {
+      throw new $Error("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.");
+    }
+    if (xhr.status !== 200 && xhr.status !== 0) {
+      throw new $Error("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.");
+    }
+    (0, $indirectEval)(xhr.responseText + '\n//# sourceURL=' + url);
+  }
+}, false);
+$def('skipWaiting', function () { return $Promise.resolve(); }, false);
+$def('clients', {
+  claim: function () { return $Promise.resolve(); },
+  matchAll: function () { return $Promise.resolve([]); },
+  get: function () { return $Promise.resolve(undefined); },
+  openWindow: function () { return $Promise.reject(new $Error('Not supported in Friebrogz')); }
+}, false);
+$def('registration', { scope: 'chrome-extension://' + $ID + '/', active: { state: 'activated' } }, false);
+$w.addEventListener('load', function () {
+  var names = ['install', 'activate'], i, e;
+  for (i = 0; i < names.length; i++) {
+    e = new $w.Event(names[i]);
+    e.waitUntil = function () {};
+    try { $w.dispatchEvent(e); } catch (err) { $report(err); }
+  }
+});
+"#;
+
+fn extension_page_shim(ctx: &ScriptCtx, kind: &str, extra: &str) -> String {
     let mut s = String::from("(function () {\n");
-    s.push_str(&shim_source(ctx));
+    s.push_str(&shim_source(ctx, kind));
     s.push_str(
         r#"
 var $def = function (name, value, enumerable) {
@@ -107,9 +153,10 @@ var $def = function (name, value, enumerable) {
 $def('chrome', $ext, false);
 $def('browser', $ext, false);
 $def('close', function () { $rpc('window.close', null).then(null, function () {}); }, true);
-})();
 "#,
     );
+    s.push_str(extra);
+    s.push_str("})();\n");
     s
 }
 
@@ -215,10 +262,12 @@ pub fn build_content(
             } else {
                 " if (!$top()) { return; }"
             };
+            // Servo has no SVGStyleElement. A binding local to the script keeps
+            // `x instanceof SVGStyleElement` working (false) without adding a global to the page.
             let _ = write!(
                 entries,
                 "function run() {{ if (!ok()) {{ return; }}{top}\n\
-                 try {{ (function (chrome, browser) {{\n{js_text}\n}})($ext, $ext); }} catch (e) {{ $report(e); }} }}\n\
+                 try {{ (function (chrome, browser, SVGStyleElement) {{\n{js_text}\n}})($ext, $ext, $w.SVGStyleElement || function SVGStyleElement() {{}}); }} catch (e) {{ $report(e); }} }}\n\
                  $when('{at}', run);\n"
             );
         }
@@ -229,7 +278,7 @@ pub fn build_content(
     } else {
         format!(
             "(function () {{\n{}{CONTENT_HELPERS}{entries}}})();\n",
-            shim_source(ctx)
+            shim_source(ctx, "content")
         )
     };
     Built { js, css }

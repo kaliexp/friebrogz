@@ -23,6 +23,12 @@ rfd = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 servo = { workspace = true, features = ["media-gstreamer"] }
 surfman = { workspace = true }
+# The sandbox probe enters Servo's gaol sandbox (the patched copy in vendor/gaol, see the root
+# Cargo.toml). Servo has the sandbox on Linux x86_64 only by default.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+gaol = "0.2.1"
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+libc = { workspace = true }
 [target.'cfg(not(windows))'.dependencies]
 servo-allocator = { workspace = true, features = ["use-jemalloc"] }
 tikv-jemalloc-sys = { workspace = true, features = ["stats"] }

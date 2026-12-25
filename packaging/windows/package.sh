@@ -2,10 +2,9 @@
 # Usage: package.sh <cargo-profile-dir> [out-dir]
 #   e.g. package.sh target/production        (out-dir defaults to dist)
 # Run from Git Bash on Windows. Writes dist/friebrogz-<version>-windows-<arch>.zip with
-# friebrogz.exe and every .dll next to it in the profile dir. Servo's own packaging copies
-# the same way (copy_windows_dependencies in python/servo/package_commands.py): the
-# no-wgl build runs on ANGLE, and mozangle's build leaves libEGL.dll and libGLESv2.dll
-# in the profile dir.
+# friebrogz.exe, the ANGLE DLLs and the VC++ runtime DLLs: the same set servo's mach puts
+# next to its exe (copy_windows_dlls_to_build_directory in python/servo/build_commands.py),
+# minus GStreamer, which Friebrogz does not use on Windows.
 set -euo pipefail
 
 profile_dir=${1:?usage: package.sh <cargo-profile-dir> [out-dir]}
@@ -18,21 +17,51 @@ root=$(cd "$here/../.." && pwd)
 
 version=$(friebrogz_version "$root")
 arch=$(uname -m)
+case "$arch" in
+    x86_64) vs_arch=x64 ;;
+    aarch64 | arm64) vs_arch=arm64 ;;
+    *) die "unsupported architecture: $arch" ;;
+esac
 name="friebrogz-$version-windows-$arch"
-[ -f "$profile_dir/friebrogz.exe" ] || { echo "missing binary: $profile_dir/friebrogz.exe" >&2; exit 1; }
-for dll in libEGL.dll libGLESv2.dll; do
-    [ -f "$profile_dir/$dll" ] || { echo "missing ANGLE library: $profile_dir/$dll" >&2; exit 1; }
+exe="$profile_dir/friebrogz.exe"
+[ -f "$exe" ] || die "missing binary: $exe"
+
+# The no-wgl build runs on ANGLE. mozangle links libEGL.dll and libGLESv2.dll into its build
+# script's OUT_DIR, and cargo does not copy them next to the exe. When a restored cache left
+# several mozangle build dirs, the newest wins.
+egl=
+for f in "$profile_dir"/build/mozangle-*/out/libEGL.dll; do
+    if [ -f "$f" ] && { [ -z "$egl" ] || [ "$f" -nt "$egl" ]; }; then
+        egl=$f
+    fi
 done
+if [ -z "$egl" ] || [ ! -f "${egl%/*}/libGLESv2.dll" ]; then
+    die "missing ANGLE libraries libEGL.dll and libGLESv2.dll under $profile_dir/build/mozangle-*/out"
+fi
+angle_dir=${egl%/*}
+
+# Rust's MSVC target and the ANGLE DLLs use the dynamic VC++ runtime. Ship it next to the exe
+# (servo's package_msvc_dlls does the same) so PCs without the VC++ Redistributable can start
+# the browser. Windows 10 and later already include the UCRT.
+vswhere=$(command -v vswhere.exe || echo "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe")
+vs=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+    -property installationPath | tr -d '\r') || die "vswhere failed: $vswhere"
+[ -n "$vs" ] || die "vswhere found no Visual Studio with the C++ build tools"
+vs=$(cygpath -u "$vs")
+crt=
+for d in "$vs"/VC/Redist/MSVC/14.*/"$vs_arch"/Microsoft.VC*.CRT; do
+    if [ -d "$d" ]; then
+        crt=$d
+    fi
+done
+[ -n "$crt" ] || die "no VC++ runtime under $vs/VC/Redist/MSVC/14.*/$vs_arch"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 pkg="$stage/$name"
 mkdir -p "$pkg"
-cp "$profile_dir/friebrogz.exe" "$pkg/"
-for f in "$profile_dir"/*.dll; do
-    cp "$f" "$pkg/"
-done
-cp "$root/packaging/icons/friebrogz.ico" "$pkg/"
+cp "$exe" "$angle_dir/libEGL.dll" "$angle_dir/libGLESv2.dll" "$crt"/*.dll \
+    "$root/packaging/icons/friebrogz.ico" "$pkg/"
 
 mkdir -p "$out_dir"
 out_abs=$(cd "$out_dir" && pwd)

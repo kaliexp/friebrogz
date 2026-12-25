@@ -1,5 +1,11 @@
 # Friebrogz app-layer contract
 
+> **Status.** This file is the design contract from the first parallel build. Its API listings, the
+> RPC bridge and the content injection design are still the reference for how the code behaves.
+> Its ownership rules ("Owner" columns, "edit only your own crate", the shared target directory
+> `/root/browser/target`) belong to that first build and no longer apply. Current rules are in
+> `AGENTS.md`; the runtime picture is in `docs/architecture.md`.
+
 This splits the Servo-facing app into four crates so they can be built in parallel. It extends
 CONTRACT.md (the bridge, injection and library APIs stay as defined there; read its "Bridge" and
 "Content injection" sections). The integration owner resolves mismatches at the join.
@@ -109,8 +115,10 @@ use std::rc::Rc;
 use url::Url;
 
 pub struct TabCtx { pub id: u64, pub url: String, pub title: String }
-pub struct LoadCtx { pub tab: Option<TabCtx>, pub active_tab: Option<TabCtx> }
-pub enum NetEffect { OpenTab { url: Url, active: bool }, UpdateActiveTab { url: Url }, ClosePopup, RefreshUi }
+/// Decided by the app from the WebView that sent the request, never from page data.
+pub enum View { Tab, Popup(String /*ext id*/), Background(String /*ext id*/) }
+pub struct LoadCtx { pub tab: Option<TabCtx>, pub active_tab: Option<TabCtx>, pub view: View }
+pub enum NetEffect { OpenTab { url: Url, active: bool }, UpdateActiveTab { url: Url }, ClosePopup, RefreshUi, CloseTab(u64), EvalInTab { tab: u64, script: String } }
 
 pub struct Net { /* private; main thread only */ }
 impl Net {
@@ -144,6 +152,19 @@ impl Net {
 
     pub fn extensions_view(&self, ctx: &egui::Context, active_tab: Option<u64>) -> Vec<ExtensionView>; // icon textures cached
     pub fn popup_url(&self, ext_id: &str) -> Option<Url>;
+
+    // Background contexts (CONTRACT.md "Background contexts and messaging"); `Net::new` runs `startup()`.
+    pub fn background_content(&self, servo: &Servo, ext_id: &str) -> Rc<UserContentManager>; // page shim + worker globals
+    pub fn background_url(&self, ext_id: &str) -> Option<Url>;
+    pub fn background_commands(&self, now: Instant) -> Vec<BgCommand>; // Start { ext_id, url } | Stop { ext_id }; call every tick
+    pub fn background_stopped(&self, ext_id: &str, crashed: bool);     // the WebView died on its own
+    pub fn active_backgrounds(&self) -> Vec<String>;
+    pub fn sync_tabs(&self, tabs: Vec<TabEntry>);                      // `Tabs::entries()` mapped; diffs become tabs.on* events
+    pub fn popup_opened(&self, ext_id: &str); pub fn popup_closed(&self, ext_id: &str);
+    pub fn action_clicked(&self, ext_id: &str, tab: Option<u64>) -> bool; // toolbar button without popup
+    pub fn fire_alarms(&self) -> bool;
+    pub fn pump(&self);                                                // answer held `runtime.poll` requests
+    pub fn next_wake(&self, now: Instant) -> Option<Instant>;          // earliest of idle stop, alarm, poll keep-alive
     pub fn install_file(&self, path: &std::path::Path) -> Result<String, String>;
     pub fn install_unpacked(&self, dir: &std::path::Path) -> Result<String, String>;
     pub fn set_extension_enabled(&self, id: &str, enabled: bool) -> Result<(), String>;
@@ -166,10 +187,16 @@ pub mod config {
     /// min(cores, 4), JIT per settings.javascript_jit, embedder_name "Friebrogz", user agent with
     /// "Friebrogz/<version>" appended, language from settings.
     pub fn servo_preferences(settings: &Settings, paths: &Paths) -> servo::Preferences;
-    /// multiprocess per settings.process_mode; sandbox off by default everywhere, opt-in via
-    /// FRIEBROGZ_SANDBOX=1 (Linux: gaol 0.2.1 seccomp lacks prlimit64; macOS: untested upstream);
+    /// multiprocess per settings.process_mode; sandbox per FRIEBROGZ_SANDBOX (`1` on, `0` off,
+    /// unset = platform default: Linux x86_64 on when `sandbox::probe()` passes, else off with a
+    /// warning; macOS x86_64 off (unverified); macOS arm64 and Windows none; multiprocess only);
     /// config_dir = paths.servo_dir(); hard_fail false.
     pub fn servo_opts(settings: &Settings, paths: &Paths) -> servo::Opts;
+}
+pub mod sandbox {
+    /// Linux x86_64: forks a child that enters Servo's gaol sandbox (vendor/gaol) and runs the
+    /// first syscalls of a content process. Cached; call in the browser process only. Err = reason.
+    pub fn probe() -> Result<(), String>;
 }
 pub mod memory {
     /// First call in main() (browser and content processes): jemalloc background_thread on,
@@ -235,5 +262,5 @@ pub mod theme {
 1. Intercepted 302 redirects followed by Servo (DNR redirect/upgrade).
 2. Popup WebView in a second `OffscreenRenderingContext` from the same `WindowRenderingContext`.
 3. UserContentManager update in `load_web_resource` applies to the document being fetched.
-4. Content processes start from our binary (`--content-process <token>`); sandbox is opt-in (`FRIEBROGZ_SANDBOX=1`, see `servo_opts`).
+4. Content processes start from our binary (`--content-process <token>`); the sandbox default is decided in `servo_opts` (probe on Linux x86_64, see `FRIEBROGZ_SANDBOX`).
 5. jemalloc mallctl settings take effect (stats readout).

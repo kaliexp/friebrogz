@@ -355,20 +355,16 @@ fn corrupt_storage_file_is_moved_aside() {
 fn unsupported_unknown_and_disabled() {
     let (_t, mut m, id) = setup();
     for method in [
-        "runtime.sendMessage",
-        "tabs.sendMessage",
         "webRequest.onBeforeRequest",
-        "alarms.create",
         "contextMenus.create",
         "notifications.create",
-        "scripting.executeScript",
         "cookies.get",
         "permissions.request",
         "storage.managed.get",
         "storage.local.bogus",
         "storage",
         "",
-        "tabs.remove",
+        "tabs.executeScript",
     ] {
         assert_eq!(
             err(&mut m, &id, method, json!({})),
@@ -410,6 +406,7 @@ fn with_active(url: &str) -> RpcContext {
         tab: None,
         active_tab: Some(tab(7, url, "Title")),
         sender_url: String::new(),
+        ..RpcContext::default()
     }
 }
 

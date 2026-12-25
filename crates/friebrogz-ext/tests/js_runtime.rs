@@ -322,8 +322,8 @@ chrome.storage.session.get({ d: 1 }).then(function (r) { log('session', r); });
 chrome.runtime.sendMessage({ x: 1 }, function (r) { log('sendMessage-cb', r === undefined, chrome.runtime.lastError && chrome.runtime.lastError.message); });
 Promise.resolve().then(function () { log('lastError-after', typeof chrome.runtime.lastError); });
 chrome.tabs.sendMessage(1, {}).then(null, function (e) { log('tabs.sendMessage', e.message); });
-[['runtime', 'getBackgroundPage'], ['tabs', 'executeScript'], ['scripting', 'executeScript'], ['cookies', 'get'],
- ['notifications', 'create'], ['contextMenus', 'create'], ['permissions', 'request'], ['alarms', 'create'],
+[['runtime', 'getBackgroundPage'], ['tabs', 'executeScript'], ['cookies', 'get'],
+ ['notifications', 'create'], ['contextMenus', 'create'], ['permissions', 'request'],
  ['webRequest', 'handlerBehaviorChanged'], ['windows', 'getCurrent'], ['runtime', 'openOptionsPage'],
  ['action', 'setTitle'], ['declarativeNetRequest', 'updateEnabledRulesets']].forEach(function (p) {
   chrome[p[0]][p[1]]().then(null, function (e) { log('unsupported', p[0] + '.' + p[1], e.message); });
@@ -389,6 +389,9 @@ fn api_behaviour_inside_a_content_script() {
         "tabs.create": {"ok": {"id": -1, "url": "chrome-extension://x/z"}},
         "action.getBadgeText": {"ok": "7"},
         "declarativeNetRequest.getEnabledRulesets": {"ok": ["main"]},
+        "runtime.sendMessage": {"err": "Could not establish connection. Receiving end does not exist."},
+        "tabs.sendMessage": {"err": "Could not establish connection. Receiving end does not exist."},
+        "runtime.connect": {"ok": {"pid": 5}},
     });
     let results = run_scenarios(
         t.path(),
@@ -454,7 +457,7 @@ fn api_behaviour_inside_a_content_script() {
     assert_eq!(tagged(snap, "session")[0], &json!(["session", {"d": 1}]));
     assert_eq!(
         tagged(snap, "sendMessage-cb")[0],
-        &json!(["sendMessage-cb", true, "Not supported in Friebrogz"])
+        &json!(["sendMessage-cb", true, "Could not establish connection. Receiving end does not exist."])
     );
     assert_eq!(
         tagged(snap, "lastError-after")[0],
@@ -462,9 +465,9 @@ fn api_behaviour_inside_a_content_script() {
     );
     assert_eq!(
         tagged(snap, "tabs.sendMessage")[0],
-        &json!(["tabs.sendMessage", "Not supported in Friebrogz"])
+        &json!(["tabs.sendMessage", "Could not establish connection. Receiving end does not exist."])
     );
-    assert_eq!(tagged(snap, "unsupported").len(), 13);
+    assert_eq!(tagged(snap, "unsupported").len(), 11);
     for e in tagged(snap, "unsupported") {
         assert_eq!(e[2], "Not supported in Friebrogz", "{e}");
     }
@@ -500,13 +503,7 @@ fn api_behaviour_inside_a_content_script() {
         assert_eq!(c["origin"], "https://friebrogz.internal/rpc");
         assert_eq!(c["t"], format!("tok-{id}"));
     }
-    for banned in [
-        "runtime.sendMessage",
-        "tabs.sendMessage",
-        "alarms.create",
-        "cookies.get",
-        "scripting.executeScript",
-    ] {
+    for banned in ["cookies.get", "tabs.executeScript"] {
         assert!(
             !methods.contains(&banned),
             "{banned} must not reach the browser"
@@ -520,14 +517,14 @@ fn api_behaviour_inside_a_content_script() {
         .unwrap();
     assert_eq!(
         get_null["keys"],
-        json!(["t", "m"]),
+        json!(["t", "c", "m"]),
         "null params are omitted"
     );
     let get_k = find("storage.local.get")
         .into_iter()
         .find(|c| c["hasP"].as_bool().unwrap())
         .unwrap();
-    assert_eq!(get_k["keys"], json!(["t", "m", "p"]));
+    assert_eq!(get_k["keys"], json!(["t", "c", "m", "p"]));
     assert_eq!(get_k["params"], json!("k"));
 
     assert_eq!(
@@ -558,6 +555,134 @@ fn api_behaviour_inside_a_content_script() {
     assert_eq!(big["params"]["big"].as_str().unwrap().len(), 59_999);
     assert_eq!(find("storage.local.remove")[0]["params"], json!(["a", "b"]));
     assert_eq!(find("storage.local.clear").len(), 1);
+}
+
+const MESSAGING_PROBE: &str = r#"
+var L = (window.__log = window.__log || []);
+function log() { L.push([].slice.call(arguments)); }
+chrome.runtime.onMessage.addListener(function (m, s, send) {
+  log('listener-1', m.kind, s.tab && s.tab.id, s.frameId);
+  if (m.kind === 'sync') { send('r:' + m.n); }
+});
+chrome.runtime.onMessage.addListener(function (m, s, send) {
+  if (m.kind === 'async') { Promise.resolve().then(function () { send('later'); }); return true; }
+  if (m.kind === 'promise') { return Promise.resolve('p:' + m.n); }
+});
+chrome.runtime.onConnect.addListener(function (port) {
+  log('connect', port.name, port.sender && port.sender.id);
+  port.onMessage.addListener(function (msg, p) { log('port-msg', msg, p === port); });
+  port.onDisconnect.addListener(function (p) { log('port-disc', p === port); });
+  port.postMessage({ hello: port.name });
+});
+chrome.storage.onChanged.addListener(function (c, a) { log('changed', c, a); });
+chrome.runtime.sendMessage({ q: 1 }).then(function (v) { log('answer', v); });
+chrome.runtime.sendMessage({ q: 2 }, function (v) { log('cb-error', v === undefined, chrome.runtime.lastError && chrome.runtime.lastError.message); });
+var out = chrome.runtime.connect({ name: 'up' });
+out.onMessage.addListener(function (m) { log('out-msg', m); });
+out.onDisconnect.addListener(function () { log('out-disc', chrome.runtime.lastError === undefined); });
+out.postMessage({ early: true });
+"#;
+
+#[test]
+fn messaging_inside_the_shim() {
+    if node().is_none() {
+        return;
+    }
+    let t = tempdir().unwrap();
+    let mut m = manager(t.path());
+    let id = install_unpacked(
+        &mut m,
+        t.path(),
+        "msg",
+        &[
+            (
+                "manifest.json",
+                r#"{"manifest_version":3,"name":"M","version":"1",
+                    "content_scripts":[{"matches":["<all_urls>"],"run_at":"document_start","js":["probe.js"]}]}"#,
+            ),
+            ("probe.js", MESSAGING_PROBE),
+        ],
+    );
+    let js = inject_js(&m, "https://a.test/");
+    syntax_check(t.path(), "messaging", &js);
+    let deliveries = json!([
+        {"k": "msg", "rid": 1, "msg": {"kind": "sync", "n": 1}, "sender": {"id": "x", "tab": {"id": 7}, "frameId": 0}},
+        {"k": "msg", "rid": 2, "msg": {"kind": "async"}, "sender": {"id": "x", "frameId": 0}},
+        {"k": "msg", "rid": 3, "msg": {"kind": "promise", "n": 3}, "sender": {"id": "x", "frameId": 0}},
+        {"k": "msg", "rid": 4, "msg": {"kind": "none"}, "sender": {"id": "x", "frameId": 0}},
+        {"k": "evt", "name": "storage.onChanged", "args": [{"k": {"newValue": 1}}, "local"]},
+        {"k": "conn", "pid": 9, "name": "chan", "sender": {"id": "x"}},
+        {"k": "port", "pid": 9, "msg": {"x": 1}},
+        {"k": "disc", "pid": 9},
+        {"k": "resp", "cid": 1, "ok": true, "v": "A"},
+        {"k": "resp", "cid": 2, "err": "The message port closed before a response was received."}
+    ]);
+    // Arrives after the connect reply, so the early message has been sent by then.
+    let later = json!([
+        {"k": "port", "pid": 5, "lid": 1, "msg": "from bg"},
+        {"k": "disc", "pid": 5, "lid": 1}
+    ]);
+    let results = run_scenarios(
+        t.path(),
+        &[json!({
+            "scripts": [js], "href": "https://a.test/", "top": true, "readyState": "loading",
+            "responses": {"runtime.connect": {"ok": {"pid": 5}}, "runtime.poll": {"seq": [{"ok": deliveries}, {"ok": later}]}},
+            "steps": [{"run": 0}, {"flush": true}, {"snap": "a"}]
+        })],
+    );
+    let snap = &results[0]["snaps"]["a"];
+    assert_eq!(snap["thrown"], json!([]));
+
+    // Listeners see the browser's sender; sendResponse, `return true` and a returned promise
+    // all answer, and a message nobody claims is answered with "no response".
+    let seen: Vec<&Value> = tagged(snap, "listener-1");
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0], &json!(["listener-1", "sync", 7, 0]));
+    let calls = snap["calls"].as_array().unwrap();
+    let find = |m: &str| -> Vec<&Value> { calls.iter().filter(|c| c["m"] == m).collect() };
+    let mut answers: Vec<Value> = find("runtime.respond").iter().map(|c| c["params"].clone()).collect();
+    answers.sort_by_key(|a| a["rid"].as_u64());
+    assert_eq!(
+        answers,
+        vec![
+            json!({"rid": 1, "v": "r:1"}),
+            json!({"rid": 2, "v": "later"}),
+            json!({"rid": 3, "v": "p:3"}),
+            json!({"rid": 4, "none": true}),
+        ]
+    );
+
+    // Our own requests: the answer resolves the promise, the error reaches the callback.
+    assert_eq!(tagged(snap, "answer")[0], &json!(["answer", "A"]));
+    assert_eq!(
+        tagged(snap, "cb-error")[0],
+        &json!(["cb-error", true, "The message port closed before a response was received."])
+    );
+    assert_eq!(find("runtime.sendMessage")[0]["params"], json!({"message": {"q": 1}, "cid": 1}));
+    assert_eq!(find("runtime.sendMessage")[1]["params"]["cid"], 2);
+
+    // Events, an incoming port and an outgoing one.
+    assert_eq!(tagged(snap, "changed")[0], &json!(["changed", {"k": {"newValue": 1}}, "local"]));
+    assert_eq!(tagged(snap, "connect")[0], &json!(["connect", "chan", "x"]));
+    assert_eq!(tagged(snap, "port-msg")[0], &json!(["port-msg", {"x": 1}, true]));
+    assert_eq!(tagged(snap, "port-disc")[0], &json!(["port-disc", true]));
+    let posts: Vec<Value> = find("port.post").iter().map(|c| c["params"].clone()).collect();
+    assert!(posts.contains(&json!({"pid": 9, "msg": {"hello": "chan"}})), "{posts:?}");
+    assert!(posts.contains(&json!({"pid": 5, "msg": {"early": true}})), "a message posted before the port is open is sent after: {posts:?}");
+    assert_eq!(find("runtime.connect")[0]["params"], json!({"lid": 1, "name": "up"}));
+    assert_eq!(tagged(snap, "out-msg")[0], &json!(["out-msg", "from bg"]));
+    assert_eq!(tagged(snap, "out-disc")[0], &json!(["out-disc", true]));
+
+    // One poll carried the listener set; the browser holds the next one open.
+    let polls = find("runtime.poll");
+    assert_eq!(polls.len(), 3);
+    assert_eq!(
+        polls[0]["params"]["events"],
+        json!(["runtime.onConnect", "runtime.onMessage", "storage.onChanged"])
+    );
+    for c in calls {
+        assert_eq!(c["t"], format!("tok-{id}"));
+    }
 }
 
 #[test]

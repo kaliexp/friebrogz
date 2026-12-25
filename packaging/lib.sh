@@ -16,3 +16,13 @@ friebrogz_version() {
     fi
     printf '%s\n' "$v"
 }
+
+# Prints an error and exits. On GitHub Actions the message is also an annotation, which the
+# check-runs API shows without access to the job log.
+die() {
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "::error::$*"
+    fi
+    echo "$*" >&2
+    exit 1
+}

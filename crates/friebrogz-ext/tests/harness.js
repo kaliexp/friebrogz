@@ -42,6 +42,8 @@ function makeEnv(sc) {
     calls.push(entry);
     let resp = (sc.responses || {})[entry.m];
     if (resp === undefined) resp = { ok: null };
+    // {seq: [r1, r2]}: one response per call, then {ok: null}.
+    if (resp && resp.seq) resp = resp.seq.length ? resp.seq.shift() : { ok: null };
     if (resp === 'echo') resp = { ok: entry.params };
     return Promise.resolve({ json: () => Promise.resolve(resp) });
   };

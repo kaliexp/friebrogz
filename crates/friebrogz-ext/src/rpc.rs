@@ -13,8 +13,9 @@ use url::Url;
 use crate::pattern::{UrlSet, strip_fragment};
 use crate::storage::Area;
 use crate::{Effect, ExtensionManager, RpcContext, RpcResult, TabInfo};
+use crate::messaging::Ctx;
 
-const UNSUPPORTED: &str = "Not supported in Friebrogz";
+pub(crate) const UNSUPPORTED: &str = "Not supported in Friebrogz";
 
 fn tab_json(t: &TabInfo, active: bool, status: &str) -> Value {
     json!({
@@ -31,7 +32,7 @@ fn tab_json(t: &TabInfo, active: bool, status: &str) -> Value {
     })
 }
 
-fn string_list(v: Option<&Value>) -> Result<Vec<String>, String> {
+pub(crate) fn string_list(v: Option<&Value>) -> Result<Vec<String>, String> {
     match v {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::String(s)) => Ok(vec![s.clone()]),
@@ -101,6 +102,12 @@ impl ExtensionManager {
             None => return Err("unknown extension".into()),
             Some(e) if !e.enabled => return Err("extension is disabled".into()),
             Some(_) => {}
+        }
+        if !crate::hub::allowed(ctx.caller, method) {
+            return Err("Not allowed in content scripts".into());
+        }
+        if let Some(r) = self.rpc_background(ext_id, ctx, method, params, effects) {
+            return r;
         }
         let d = self.data.get_mut(ext_id).ok_or("unknown extension")?;
         let null = Value::Null;
@@ -231,14 +238,31 @@ impl ExtensionManager {
                 };
                 let arg = if params.is_null() { &null } else { params };
                 let st = &mut d.storage;
-                match op {
+                let res = match op {
                     "get" => st.get(area, arg),
                     "set" => st.set(area, arg),
                     "remove" => st.remove(area, arg),
                     "clear" => Ok(st.clear(area)),
                     "getBytesInUse" => st.bytes_in_use(area, arg).map(|n| json!(n)),
                     _ => Err(UNSUPPORTED.into()),
+                };
+                if matches!(op, "set" | "remove" | "clear")
+                    && let Ok(changes) = &res
+                    && changes.as_object().is_some_and(|o| !o.is_empty())
+                {
+                    // Other contexts of the extension hear about it; the caller fires its own.
+                    let origin = crate::hub::caller_ctx(ctx).ok().map(|(c, _)| c);
+                    let area_name = m.split('.').nth(1).unwrap_or("local");
+                    let targets = d.bg.hub.broadcast(
+                        "storage.onChanged",
+                        json!([changes, area_name]),
+                        origin.as_ref(),
+                    );
+                    if targets.contains(&Ctx::Background) {
+                        d.bg.life.wake(std::time::Instant::now());
+                    }
                 }
+                res
             }
         }
     }

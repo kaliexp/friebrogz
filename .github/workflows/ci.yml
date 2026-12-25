@@ -104,11 +104,58 @@ jobs:
       - name: Package
         run: packaging/linux/package.sh target/production dist
 
+      # Uploaded before the smoke test, so a failed smoke run still leaves the package to try by hand.
       - uses: actions/upload-artifact@v4
         with:
           name: friebrogz-linux
           path: dist/*
           if-no-files-found: error
+
+      # Starts the packaged build on a virtual display with software GL and checks that it
+      # spawns a content process and runs JS (`friebrogz --smoke-test`, see crates/friebrogz/src/smoke.rs).
+      - name: Unpack package for smoke test
+        run: |
+          set -euo pipefail
+          command -v xvfb-run >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb; }
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/smoke"
+          bin=$(find "$RUNNER_TEMP/smoke" -name friebrogz -type f | head -n1)
+          test -x "$bin"
+          echo "SMOKE_BIN=$bin" >> "$GITHUB_ENV"
+
+      # FRIEBROGZ_SANDBOX unset: the default path. The browser probes Servo's sandbox and falls
+      # back to unsandboxed content processes when the runner blocks user namespaces.
+      # xvfb-run runs the program with `2>&1`, so its stderr arrives on stdout: log both.
+      - name: Smoke test
+        timeout-minutes: 5
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          RUST_LOG: "warn,friebrogz_platform=info"
+        run: |
+          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 > smoke.log 2>&1 ||
+            { packaging/annotate-log.sh error "linux smoke test" smoke.log; exit 1; }
+          # Public record of what the sandbox probe decided on this runner.
+          grep -i 'sandbox' smoke.log > smoke-probe.log || true
+          packaging/annotate-log.sh notice "linux sandbox probe" smoke-probe.log 5
+
+      - name: Upload smoke log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log-linux
+          path: smoke*.log
+          if-no-files-found: ignore
+
+      # Informational: the sandbox forced on, without the probe's fallback.
+      - name: Smoke test with sandbox forced (informational)
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          FRIEBROGZ_SANDBOX: "1"
+        run: |
+          xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 > smoke-sandbox.log 2>&1 ||
+            { packaging/annotate-log.sh warning "linux sandbox smoke test" smoke-sandbox.log; exit 1; }
 
   macos:
     needs: test
@@ -146,11 +193,45 @@ jobs:
       - name: Package
         run: packaging/macos/package.sh target/production dist
 
+      # Uploaded before the smoke test, so a failed smoke run still leaves the package to try by hand.
       - uses: actions/upload-artifact@v4
         with:
           name: friebrogz-macos
           path: dist/*
           if-no-files-found: error
+
+      # Hosted macOS runners have a window server (servo runs `./mach smoketest` there).
+      - name: Unpack package for smoke test
+        run: |
+          set -euo pipefail
+          dmg=$(ls dist/*.dmg 2>/dev/null | head -n1 || true)
+          if [ -n "$dmg" ]; then
+            hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/smoke" "$dmg"
+          else
+            mkdir -p "$RUNNER_TEMP/smoke"
+            ditto -x -k dist/*.zip "$RUNNER_TEMP/smoke"
+          fi
+          bin="$RUNNER_TEMP/smoke/Friebrogz.app/Contents/MacOS/friebrogz"
+          test -x "$bin"
+          echo "SMOKE_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Smoke test
+        timeout-minutes: 5
+        run: |
+          "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log ||
+            { packaging/annotate-log.sh error "macos smoke test" smoke.log; exit 1; }
+
+      - name: Upload smoke log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log-macos
+          path: smoke*.log
+          if-no-files-found: ignore
+
+      - name: Detach smoke volume
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/smoke" -force || true
 
   windows:
     needs: test
@@ -211,11 +292,43 @@ jobs:
       - name: Package
         run: packaging/windows/package.sh target/production dist
 
+      # Uploaded before the smoke test, so a failed smoke run still leaves the package to try by hand.
       - uses: actions/upload-artifact@v4
         with:
           name: friebrogz-windows
           path: dist/*
           if-no-files-found: error
+
+      # Runs the extracted zip, which proves the DLL set from packaging/windows/package.sh is complete.
+      - name: Smoke test
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'smoke'
+          Expand-Archive -Path (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName -DestinationPath $dir -Force
+          $exe = Get-ChildItem -Path $dir -Recurse -Filter friebrogz.exe | Select-Object -First 1
+          if (-not $exe) { throw 'friebrogz.exe not found in the package' }
+          # Wait for friebrogz.exe only: `Start-Process -Wait` also waits for its descendants, and
+          # smoke mode exits without stopping content processes on Windows (smoke.rs kill_children).
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--smoke-test', '--smoke-timeout', '120' `
+            -WorkingDirectory $exe.DirectoryName -RedirectStandardError (Join-Path $PWD 'smoke.log') -NoNewWindow -PassThru
+          $null = $p.Handle  # keeps ExitCode readable after the process exits
+          $p.WaitForExit()
+          Get-Content smoke.log -Tail 40
+          if ($p.ExitCode -ne 0) {
+            # Plain `bash` in pwsh can resolve to the WSL stub in System32; use Git Bash.
+            & "$env:ProgramFiles\Git\bin\bash.exe" packaging/annotate-log.sh error 'windows smoke test' smoke.log
+            throw "smoke test exited with $($p.ExitCode)"
+          }
+
+      - name: Upload smoke log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log-windows
+          path: smoke*.log
+          if-no-files-found: ignore
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

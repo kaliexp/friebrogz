@@ -40,6 +40,20 @@ pub struct Views {
     pub total_tabs: usize,
 }
 
+/// One tab as extensions see it (`chrome.tabs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabEntry {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub active: bool,
+    pub pinned: bool,
+    pub audible: bool,
+    /// The tab has a WebView. Unloaded tabs have none and cannot receive messages.
+    pub loaded: bool,
+    pub loading: bool,
+}
+
 pub struct Tabs {
     m: Model,
     /// The tab whose WebView is currently `show()`n.
@@ -92,6 +106,25 @@ impl Tabs {
 
     pub fn live_webviews(&self) -> Vec<WebView> {
         self.m.ordered_ids().into_iter().filter_map(|id| self.webview(id)).collect()
+    }
+
+    /// Every tab in display order (essentials, then each workspace's tabs).
+    pub fn entries(&self) -> Vec<TabEntry> {
+        self.m
+            .ordered_ids()
+            .into_iter()
+            .filter_map(|id| self.m.tabs.get(&id))
+            .map(|t| TabEntry {
+                id: t.id,
+                url: t.url.clone(),
+                title: t.title.clone(),
+                active: self.m.active == Some(t.id),
+                pinned: t.pinned || t.essential,
+                audible: t.audible,
+                loaded: t.webview.is_some(),
+                loading: t.loading,
+            })
+            .collect()
     }
 
     /// Reports WebViews dropped without a host (crashes) to `host`. Every method that takes a
@@ -740,6 +773,21 @@ mod tests {
             t.handle(&host, &Action::ZoomOut);
         }
         assert_eq!(t.views().page.zoom, ZOOM_MIN);
+    }
+
+    #[test]
+    fn entries_list_every_tab_in_display_order_with_their_state() {
+        let mut t = tabs();
+        t.m.set_active(2, Instant::now());
+        t.m.tabs.get_mut(&2).unwrap().audible = true;
+        let e = t.entries();
+        assert_eq!(e.iter().map(|x| x.id).collect::<Vec<_>>(), vec![8, 1, 2, 3]);
+        assert_eq!(e.iter().filter(|x| x.active).map(|x| x.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(e.iter().filter(|x| x.pinned).map(|x| x.id).collect::<Vec<_>>(), vec![8, 1]);
+        assert!(e[2].audible && !e[1].audible);
+        assert!(e.iter().all(|x| !x.loaded), "no WebView exists in these tests");
+        assert_eq!(e[1].url, "https://a.test/");
+        assert_eq!(e[1].title, "T1");
     }
 
     #[test]

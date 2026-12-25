@@ -13,6 +13,7 @@ mod input;
 mod popup;
 mod shell;
 mod shortcuts;
+mod smoke;
 mod timers;
 mod window;
 
@@ -71,7 +72,14 @@ fn run() -> Result<(), String> {
     let argv: Vec<String> = std::env::args().collect();
     let args = args::parse(&argv);
 
-    let paths = match &args.profile {
+    // Smoke mode never touches the user's profile: it runs on a fresh temporary one.
+    let smoke_profile = if args.smoke_test {
+        Some(smoke::init(args.smoke_timeout).map_err(|err| format!("cannot prepare the smoke profile: {err}"))?)
+    } else {
+        None
+    };
+    let profile = smoke_profile.as_ref().or(args.profile.as_ref());
+    let paths = match profile {
         Some(dir) => Paths::under(dir),
         None => Paths::system(),
     }
@@ -84,7 +92,8 @@ fn run() -> Result<(), String> {
         session = Session::default();
     }
     let history = History::load(&paths.history_file());
-    let open = args.open.as_deref().and_then(|arg| open_target(arg, &settings));
+    let open_arg = args.open.as_deref().or(args.smoke_test.then_some(smoke::DEFAULT_URL));
+    let open = open_arg.and_then(|arg| open_target(arg, &settings));
 
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
