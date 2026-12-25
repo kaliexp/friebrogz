@@ -123,13 +123,19 @@ jobs:
           test -x "$bin"
           echo "SMOKE_BIN=$bin" >> "$GITHUB_ENV"
 
+      # FRIEBROGZ_SANDBOX unset: the default path. The browser probes Servo's sandbox and falls
+      # back to unsandboxed content processes when the runner blocks user namespaces.
       - name: Smoke test
         timeout-minutes: 5
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
+          RUST_LOG: "warn,friebrogz_platform=info"
         run: |
           xvfb-run -a "$SMOKE_BIN" --smoke-test --smoke-timeout 120 2> smoke.log ||
             { packaging/annotate-log.sh error "linux smoke test" smoke.log; exit 1; }
+          # Public record of what the sandbox probe decided on this runner.
+          grep -i 'sandbox' smoke.log > smoke-probe.log || true
+          packaging/annotate-log.sh notice "linux sandbox probe" smoke-probe.log 5
 
       - name: Upload smoke log
         if: failure()
@@ -139,8 +145,8 @@ jobs:
           path: smoke*.log
           if-no-files-found: ignore
 
-      # Informational: does Servo's content-process sandbox work on this runner?
-      - name: Smoke test with sandbox (informational)
+      # Informational: the sandbox forced on, without the probe's fallback.
+      - name: Smoke test with sandbox forced (informational)
         continue-on-error: true
         timeout-minutes: 5
         env:

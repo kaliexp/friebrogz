@@ -79,3 +79,7 @@ strip = true
 # Same as servo's workspace: keep jemalloc optimized even in dev builds.
 [profile.dev.package.tikv-jemalloc-sys]
 opt-level = 1
+
+# Servo's content-process sandbox (gaol 0.2.1) is patched in vendor/gaol; see vendor/gaol/PATCHES.md.
+[patch.crates-io]
+gaol = { path = "vendor/gaol" }

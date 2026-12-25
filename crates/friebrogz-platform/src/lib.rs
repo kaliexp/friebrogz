@@ -4,4 +4,5 @@
 pub mod config;
 pub mod dialogs;
 pub mod keys;
+pub mod sandbox;
 pub mod memory;

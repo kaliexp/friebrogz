@@ -166,10 +166,16 @@ pub mod config {
     /// min(cores, 4), JIT per settings.javascript_jit, embedder_name "Friebrogz", user agent with
     /// "Friebrogz/<version>" appended, language from settings.
     pub fn servo_preferences(settings: &Settings, paths: &Paths) -> servo::Preferences;
-    /// multiprocess per settings.process_mode; sandbox off by default everywhere, opt-in via
-    /// FRIEBROGZ_SANDBOX=1 (Linux: gaol 0.2.1 seccomp lacks prlimit64; macOS: untested upstream);
+    /// multiprocess per settings.process_mode; sandbox per FRIEBROGZ_SANDBOX (`1` on, `0` off,
+    /// unset = platform default: Linux x86_64 on when `sandbox::probe()` passes, else off with a
+    /// warning; macOS off; Windows none; multiprocess only);
     /// config_dir = paths.servo_dir(); hard_fail false.
     pub fn servo_opts(settings: &Settings, paths: &Paths) -> servo::Opts;
+}
+pub mod sandbox {
+    /// Linux x86_64: forks a child that enters Servo's gaol sandbox (vendor/gaol) and runs the
+    /// first syscalls of a content process. Cached; call in the browser process only. Err = reason.
+    pub fn probe() -> Result<(), String>;
 }
 pub mod memory {
     /// First call in main() (browser and content processes): jemalloc background_thread on,
@@ -235,5 +241,5 @@ pub mod theme {
 1. Intercepted 302 redirects followed by Servo (DNR redirect/upgrade).
 2. Popup WebView in a second `OffscreenRenderingContext` from the same `WindowRenderingContext`.
 3. UserContentManager update in `load_web_resource` applies to the document being fetched.
-4. Content processes start from our binary (`--content-process <token>`); sandbox is opt-in (`FRIEBROGZ_SANDBOX=1`, see `servo_opts`).
+4. Content processes start from our binary (`--content-process <token>`); the sandbox default is decided in `servo_opts` (probe on Linux x86_64, see `FRIEBROGZ_SANDBOX`).
 5. jemalloc mallctl settings take effect (stats readout).

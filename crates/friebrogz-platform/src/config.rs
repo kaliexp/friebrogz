@@ -4,6 +4,8 @@ use friebrogz_core::paths::Paths;
 use friebrogz_core::settings::{Language, ProcessMode, Settings};
 use servo::{Opts, Preferences};
 
+use crate::sandbox;
+
 const HISTORY_MAX_LENGTH: i64 = 5;
 const DISK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// The memory cache uses a unit weigher: this is the number of cached responses, not bytes.
@@ -63,36 +65,85 @@ pub fn servo_preferences(settings: &Settings, paths: &Paths) -> Preferences {
     prefs
 }
 
-/// multiprocess per `settings.process_mode`; sandbox only when opted in (see `SANDBOX_ENV`);
-/// config_dir = `paths.servo_dir()`; hard_fail false.
+/// multiprocess per `settings.process_mode`; sandbox per `SANDBOX_ENV` and the platform default
+/// (see `sandbox_enabled`); config_dir = `paths.servo_dir()`; hard_fail false.
+///
+/// Call it in the browser process only: on Linux x86_64 it may run the sandbox probe (once).
 pub fn servo_opts(settings: &Settings, paths: &Paths) -> Opts {
     let multiprocess = settings.process_mode == ProcessMode::Multi;
-    let opted_in = std::env::var(SANDBOX_ENV).is_ok_and(|v| v == "1");
+    let setting = std::env::var(SANDBOX_ENV).ok();
     Opts {
         multiprocess,
-        sandbox: sandbox_enabled(multiprocess, opted_in),
+        sandbox: sandbox_enabled(multiprocess, setting.as_deref(), SANDBOX_PLATFORM, sandbox::probe),
         config_dir: Some(paths.servo_dir()),
         hard_fail: false,
         ..Opts::default()
     }
 }
 
-/// Set to `1` to run content processes in Servo's sandbox. Off by default on every platform:
-/// - Linux: gaol 0.2.1's seccomp allowlist (platform/linux/seccomp.rs, ALLOWED_SYSCALLS, 21
-///   syscalls) has no `prlimit64`, which glibc >= 2.33 uses for `getrlimit`, so every sandboxed
-///   content process is killed right after entering the sandbox and no page loads.
-/// - macOS: the same code path is never exercised by Servo's CI (no `--sandbox` in its
-///   workflows) and is unverified here.
+/// Switch for the content-process sandbox: `1` forces it on, `0` forces it off, anything else
+/// (or unset) is the platform default:
+/// - Linux x86_64: on when the sandbox probe shows it works on this machine, otherwise off with a
+///   warning. The patched gaol in `vendor/gaol` has the seccomp allowlist glibc >= 2.33 needs.
+/// - macOS: off. Servo's Seatbelt path breaks here: pages do not load (the CI smoke test with
+///   `FRIEBROGZ_SANDBOX=1` times out on macos-15 arm64; without it the same build passes in 4 s).
+///   `1` still forces it on.
+/// - Windows and other architectures: Servo has no sandbox (`create_sandbox` panics), so the
+///   switch is ignored.
 ///
-/// Content processes stay separate processes either way, just without seccomp/chroot/Seatbelt.
-/// Only the browser process reads this; content processes receive `Opts` over IPC.
+/// The sandbox only applies in multiprocess mode. Only the browser process reads this; content
+/// processes receive `Opts` over IPC.
 pub const SANDBOX_ENV: &str = "FRIEBROGZ_SANDBOX";
 
-/// Targets where Servo has a sandbox at all; elsewhere `create_sandbox` panics.
-const SANDBOX_AVAILABLE: bool = cfg!(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"));
+/// What Servo offers for the sandbox on the target this was built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SandboxPlatform {
+    /// gaol with namespaces, chroot and seccomp. On by default if the probe passes.
+    LinuxX86_64,
+    /// gaol with Seatbelt. Pages do not load with it, so off unless forced.
+    MacOs,
+    /// No sandbox in Servo.
+    Unsupported,
+}
 
-fn sandbox_enabled(multiprocess: bool, opted_in: bool) -> bool {
-    multiprocess && opted_in && SANDBOX_AVAILABLE
+const SANDBOX_PLATFORM: SandboxPlatform = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    SandboxPlatform::LinuxX86_64
+} else if cfg!(target_os = "macos") {
+    SandboxPlatform::MacOs
+} else {
+    SandboxPlatform::Unsupported
+};
+
+/// Whether content processes run in Servo's sandbox. `setting` is the value of `SANDBOX_ENV`;
+/// `probe` says whether the sandbox works on this machine and runs only when the answer depends
+/// on it (platform default on Linux x86_64, multiprocess mode).
+fn sandbox_enabled(
+    multiprocess: bool,
+    setting: Option<&str>,
+    platform: SandboxPlatform,
+    probe: impl FnOnce() -> Result<(), String>,
+) -> bool {
+    if !multiprocess {
+        return false;
+    }
+    if platform == SandboxPlatform::Unsupported {
+        if setting == Some("1") {
+            log::warn!("{SANDBOX_ENV}=1 ignored: Servo has no content-process sandbox on this platform");
+        }
+        return false;
+    }
+    match (setting, platform) {
+        (Some("0"), _) => false,
+        (Some("1"), _) => true,
+        (_, SandboxPlatform::LinuxX86_64) => match probe() {
+            Ok(()) => true,
+            Err(reason) => {
+                log::warn!("content-process sandbox disabled, pages run without it: {reason}");
+                false
+            },
+        },
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -136,15 +187,61 @@ mod tests {
         assert_eq!(opts.config_dir.as_deref(), Some(paths.servo_dir().as_path()));
         settings.process_mode = ProcessMode::Multi;
         let opts = servo_opts(&settings, &paths);
-        assert!(opts.multiprocess);
-        assert!(!opts.sandbox, "sandbox must stay off unless {SANDBOX_ENV}=1");
+        assert!(opts.multiprocess && !opts.hard_fail);
         let _ = std::fs::remove_dir_all(root);
     }
 
+    const PLATFORMS: [SandboxPlatform; 3] =
+        [SandboxPlatform::LinuxX86_64, SandboxPlatform::MacOs, SandboxPlatform::Unsupported];
+
+    /// Runs `sandbox_enabled` with a probe that returns `result`; also returns how often it ran.
+    fn decide(multiprocess: bool, setting: Option<&str>, platform: SandboxPlatform, result: Result<(), &str>) -> (bool, u32) {
+        let calls = std::cell::Cell::new(0);
+        let enabled = sandbox_enabled(multiprocess, setting, platform, || {
+            calls.set(calls.get() + 1);
+            result.map_err(str::to_string)
+        });
+        (enabled, calls.get())
+    }
+
     #[test]
-    fn sandbox_needs_multiprocess_and_opt_in() {
-        assert!(!sandbox_enabled(false, true));
-        assert!(!sandbox_enabled(true, false));
-        assert_eq!(sandbox_enabled(true, true), SANDBOX_AVAILABLE);
+    fn single_process_is_never_sandboxed_or_probed() {
+        for platform in PLATFORMS {
+            for setting in [None, Some("1"), Some("0")] {
+                assert_eq!(decide(false, setting, platform, Ok(())), (false, 0), "{platform:?} {setting:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn linux_default_follows_the_probe() {
+        let linux = SandboxPlatform::LinuxX86_64;
+        assert_eq!(decide(true, None, linux, Ok(())), (true, 1));
+        assert_eq!(decide(true, None, linux, Err("user namespaces are disabled")), (false, 1));
+        // Values other than 0 and 1 mean "default".
+        for setting in ["", "yes", "true", "2"] {
+            assert_eq!(decide(true, Some(setting), linux, Ok(())), (true, 1), "{setting:?}");
+            assert_eq!(decide(true, Some(setting), linux, Err("no")), (false, 1), "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_setting_overrides_the_probe_without_running_it() {
+        for platform in [SandboxPlatform::LinuxX86_64, SandboxPlatform::MacOs] {
+            assert_eq!(decide(true, Some("0"), platform, Ok(())), (false, 0), "{platform:?}");
+            assert_eq!(decide(true, Some("1"), platform, Err("no")), (true, 0), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn macos_is_off_by_default() {
+        assert_eq!(decide(true, None, SandboxPlatform::MacOs, Ok(())), (false, 0));
+    }
+
+    #[test]
+    fn unsupported_platform_ignores_the_setting() {
+        for setting in [None, Some("1"), Some("0")] {
+            assert_eq!(decide(true, setting, SandboxPlatform::Unsupported, Ok(())), (false, 0), "{setting:?}");
+        }
     }
 }
