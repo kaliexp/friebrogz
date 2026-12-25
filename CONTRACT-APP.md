@@ -1,5 +1,11 @@
 # Friebrogz app-layer contract
 
+> **Status.** This file is the design contract from the first parallel build. Its API listings, the
+> RPC bridge and the content injection design are still the reference for how the code behaves.
+> Its ownership rules ("Owner" columns, "edit only your own crate", the shared target directory
+> `/root/browser/target`) belong to that first build and no longer apply. Current rules are in
+> `AGENTS.md`; the runtime picture is in `docs/architecture.md`.
+
 This splits the Servo-facing app into four crates so they can be built in parallel. It extends
 CONTRACT.md (the bridge, injection and library APIs stay as defined there; read its "Bridge" and
 "Content injection" sections). The integration owner resolves mismatches at the join.
