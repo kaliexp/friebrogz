@@ -9,15 +9,15 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0"
-url = "2.5"
-log = "0.4.32"
-sys-locale = "0.3"
-dirs = "7.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+log = { workspace = true }
+sys-locale = { workspace = true }
+dirs = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_SystemInformation",
     "Win32_System_ProcessStatus",
@@ -26,11 +26,11 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.7"
-libc = "0.2"
+mach2 = { workspace = true }
+libc = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
